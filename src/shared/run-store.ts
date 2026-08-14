@@ -353,18 +353,256 @@ export async function stampMicrovmId(input: {
  * than written as undefined: a plain `SET hookTokenHash = :hth` with no value is a DynamoDB
  * validation error, and writing an empty value would strand the brokered terminate on a
  * hash that can never match (silently regressing ADR-019 to Reaper-only reaping).
+ *
+ * Writes the id TWICE, to two attributes with different meanings (ADR-061):
+ *   - `microvmId` — the VM that RAN this job. Plain SET; the attribution repair may later correct
+ *     it when GitHub proves the job ran on someone else's VM.
+ *   - `provisionedMicrovmId` — the VM LAUNCHED under this row's ref. `if_not_exists`, because it
+ *     is the identity the brokered self-terminate resolves and must never move once a VM exists
+ *     holding this ref. (A quota-throttled redelivery re-mints and re-launches, ADR-016; the FIRST
+ *     launch under this ref is the one whose VM can still be alive asking to terminate.)
  */
 export function buildStampUpdate(
   microvmId: string,
   hookTokenHash?: string,
 ): { updateExpression: string; values: Record<string, unknown> } {
-  const setParts = ['microvmId = :mid'];
+  const setParts = [
+    'microvmId = :mid',
+    'provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid)',
+  ];
   const values: Record<string, unknown> = { ':mid': microvmId };
   if (hookTokenHash) {
     setParts.push('hookTokenHash = :hth');
     values[':hth'] = hookTokenHash;
   }
   return { updateExpression: `SET ${setParts.join(', ')}`, values };
+}
+
+// ---- Mis-attributed microVM repair (ADR-061) -------------------------------
+// GitHub matches a JIT runner by LABEL, not by job. With N identically-labelled jobs queued,
+// the runner we minted for job A can be handed job B. These two writes move the bookkeeping
+// onto the truth the `runner_name` on B's webhook proves, WITHOUT inventing a new status and
+// without widening what counts as terminal.
+
+export interface AttributeMicrovmInput {
+  repoId: number;
+  runId: number;
+  jobId: number;
+  /** The VM that actually ran this job (provisioned for `attributedFrom`). */
+  microvmId: string;
+  /** Flavor the VM was launched as — without it the run cannot be priced at all. */
+  flavor?: string;
+  /** The job the VM was provisioned for. */
+  attributedFrom: { runId: number; jobId: number };
+  /** The intended row's `runningAt` — the real launch instant, used only to FILL a gap. */
+  runningAt?: string;
+}
+
+/**
+ * Build the write that credits a run row with the microVM that actually ran it (pure).
+ *
+ * Deliberately NOT a status transition: GitHub's own `in_progress`/`completed` deliveries drive
+ * this row's status, and they are the authority on when the job ran. This write only corrects
+ * WHICH VM the row's compute belongs to — `microvmId` (log links, Reaper correlation,
+ * `hasRunMicrovm`), `flavor` (the rate), `runningAt` (the billing start) — plus the
+ * `attributedFrom` audit pair.
+ *
+ * These are OVERWRITES, not `if_not_exists` fills, and that is the whole point. An existing
+ * `microvmId` on this row is Provision's stamp of the VM it LAUNCHED for this job — not evidence
+ * that VM ran it. Under a backlog both are true at once: runner A and runner B are launched, then
+ * GitHub gives runner A to job B. Preserving B's own stamp would leave B pointing at runner B
+ * (which is running job A) while `attributedFrom` says otherwise — corrupting B's cost, its log
+ * link and Reaper's correlation, and letting two rows claim the same VM once the chain continues.
+ * The delivery's `runner_name` is direct evidence from GitHub about which VM ran this job; the
+ * row's own stamp is only evidence about which VM we launched. Evidence wins.
+ *
+ * `runningAt` moves WITH the id, and this is the one sanctioned exception to ADR-042's write-once
+ * watermark. The watermark exists to price the VM the row ran on; once that VM changes, keeping the
+ * old instant would price VM-B's window against VM-A's clock. It is not a re-stamp of the same
+ * fact but a correction of provenance, and it is idempotent — a redelivery carries the same runner
+ * name and therefore writes the same values.
+ *
+ * `provisionedMicrovmId` is deliberately NOT touched: this row still owns the VM launched under its
+ * own ref, and the brokered self-terminate must keep resolving it (ADR-021).
+ *
+ * `hookTokenHash` is likewise not copied — duplicating a bearer-secret verifier onto a second
+ * partition would widen the token's blast radius for no gain.
+ */
+export function buildAttributeUpdate(
+  input: AttributeMicrovmInput,
+  now: Date = new Date(),
+): { updateExpression: string; values: Record<string, unknown> } {
+  const setParts = ['microvmId = :mid', 'attributedFrom = :from', 'updatedAt = :now'];
+  const values: Record<string, unknown> = {
+    ':mid': input.microvmId,
+    ':from': { runId: input.attributedFrom.runId, jobId: input.attributedFrom.jobId },
+    ':now': now.toISOString(),
+  };
+  if (input.flavor !== undefined) {
+    setParts.push('flavor = :flavor');
+    values[':flavor'] = input.flavor;
+  }
+  if (input.runningAt !== undefined) {
+    setParts.push('runningAt = :ra');
+    values[':ra'] = input.runningAt;
+  }
+  return { updateExpression: `SET ${setParts.join(', ')}`, values };
+}
+
+/**
+ * Credit a run row with the microVM that actually ran it.
+ *
+ * Requires the row to EXIST, and the caller ensures that first (`plan.ensureRow` → `putQueuedRun`)
+ * because a job GitHub gave our VM to may never have been claimed here. The existence condition is
+ * kept rather than made an upsert on purpose: an upsert would have to invent `repoFullName`,
+ * `installationId`, `labels`, `createdAt` and the GSI2 keys from nothing, producing a half-formed
+ * row that the Runs screen and the repo-history index would both render wrong. A missing row is
+ * therefore reported (`false`), logged, and repaired by the next delivery for the same job — the
+ * `completed` backstop re-runs the whole plan.
+ *
+ * Note this does NOT touch `gsi1pk`: status is unchanged, so the status index must not move.
+ */
+export async function attributeMicrovmToRun(input: AttributeMicrovmInput): Promise<boolean> {
+  const { updateExpression, values } = buildAttributeUpdate(input);
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
+        UpdateExpression: updateExpression,
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false;
+    throw err;
+  }
+}
+
+export interface ReleaseRunInput {
+  repoId: number;
+  runId: number;
+  jobId: number;
+  /** The job GitHub gave this run's microVM to. */
+  reassignedTo: { runId: number; jobId: number };
+  /**
+   * The VM id we believe this row RAN (its `microvmId`). The release only applies if the stored id
+   * still matches, so a stale/duplicate delivery cannot release a row that has since been credited
+   * with a different VM. Omit only when the row never recorded one.
+   */
+  expectedMicrovmId?: string;
+  reason: string;
+}
+
+/**
+ * Build the write that releases a run whose microVM went to another job (pure).
+ *
+ * This is the ONE place a run row moves BACKWARDS (`provisioning`/`running` → `queued`), so the
+ * reasoning has to be explicit. The forward-only rule (ADR-009) exists to stop a late or
+ * duplicate webhook from regressing a row on no evidence. This write is the opposite case: a
+ * signed delivery has PROVEN the job never started here — GitHub still lists it as queued with
+ * no runner — so `running` is the false state and `queued` is the true one. Leaving it
+ * `running` is the defect (a row stranded until the Reaper times it out, inflating the error
+ * rate and the cost of a job that never ran); inventing a new terminal state would be worse,
+ * because the job is genuinely still going to run.
+ *
+ * What is cleared, and why:
+ *   - `runningAt` — REMOVEd. It is the billing start (ADR-042) and this row's copy belongs to the
+ *     other job's compute, which now carries it. Left in place the same VM-minute would be billed
+ *     twice, and it would price a window this row never had.
+ *   - `microvmId` — REMOVEd. It means "the VM that RAN this job", and this job ran nothing. Left
+ *     in place, cost projections would price another job's compute here and the Reaper would
+ *     orphan-close this row the moment that VM died — even though the job might by then be
+ *     genuinely running on a different runner.
+ *   - `provisionedMicrovmId` — KEPT, untouched. The VM launched under this row's ref is alive and
+ *     its brokered self-terminate resolves through this row (ADR-021/ADR-061). Clearing it would
+ *     strand a live VM until the lifetime cap.
+ *   - `flavor` — kept. It is what the job WILL be routed to, and support reads it on a queued row.
+ *
+ * Guarded so it is safe to replay: it applies only from `provisioning`/`running` (the states the
+ * mis-attribution could have left behind) and only while the stored `microvmId` is the one we are
+ * clearing. A second delivery finds the row already `queued` and is a no-op.
+ *
+ * When the caller saw NO `microvmId` on the row, the guard becomes `attribute_not_exists(microvmId)`
+ * rather than nothing, and that asymmetry is load-bearing. The planner reads the source row while
+ * Provision may still be mid-flight on it (`provisioning` → launch → stamp → `running`), and the
+ * read is a point-in-time observation while this write evaluates against the row as it is NOW. Were
+ * the no-VM branch unguarded, a stamp landing in between would leave the row `queued` while still
+ * holding the id of the VM that is at that moment running the OTHER job — pricing another job's
+ * compute here (`hasRunMicrovm` reads a `microvmId` on any status) and pointing this row's log link
+ * and Reaper correlation at a live, unrelated VM. Worse, that same stale read produced no credit
+ * for the job that ran, so the VM would be attributed to nobody. Refusing instead is recoverable:
+ * the caller reports `false` and the `completed` delivery replays the whole plan from a fresh read,
+ * which then sees the id and takes the guarded path.
+ */
+export function buildReleaseUpdate(
+  input: ReleaseRunInput,
+  now: Date = new Date(),
+): { updateExpression: string; condition: string; names: Record<string, string>; values: Record<string, unknown> } {
+  const iso = now.toISOString();
+  const names: Record<string, string> = { '#s': 'status' };
+  const values: Record<string, unknown> = {
+    ':queued': 'queued' satisfies RunStatus,
+    ':now': iso,
+    ':gpk': 'RUNSTATUS#queued',
+    ':to': { runId: input.reassignedTo.runId, jobId: input.reassignedTo.jobId },
+    ':reason': input.reason,
+    ':running': 'running' satisfies RunStatus,
+    ':provisioning': 'provisioning' satisfies RunStatus,
+  };
+  const setParts = [
+    '#s = :queued',
+    'updatedAt = :now',
+    'gsi1pk = :gpk',
+    'gsi1sk = :now',
+    'reassignedTo = :to',
+    'reassignedAt = :now',
+    'reason = :reason',
+  ];
+  const removeParts = ['runningAt'];
+  let condition = 'attribute_exists(pk) AND #s IN (:running, :provisioning)';
+  if (input.expectedMicrovmId !== undefined) {
+    removeParts.push('microvmId');
+    condition += ' AND microvmId = :expected';
+    values[':expected'] = input.expectedMicrovmId;
+  } else {
+    // We believe this row never recorded a ran-VM. Assert it, so a stamp that landed after the
+    // caller's read refuses the release instead of stranding its id on a `queued` row.
+    condition += ' AND attribute_not_exists(microvmId)';
+  }
+  return {
+    updateExpression: `SET ${setParts.join(', ')} REMOVE ${removeParts.join(', ')}`,
+    condition,
+    names,
+    values,
+  };
+}
+
+/**
+ * Release a run whose microVM GitHub gave to another job: back to `queued`, marked with where
+ * the VM went. Returns false when the guard rejected it (already released, or the row now holds
+ * a different VM) — both are no-ops, not errors.
+ */
+export async function releaseReassignedRun(input: ReleaseRunInput): Promise<boolean> {
+  const { updateExpression, condition, names, values } = buildReleaseUpdate(input);
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
+        UpdateExpression: updateExpression,
+        ConditionExpression: condition,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false;
+    throw err;
+  }
 }
 
 /**
@@ -487,16 +725,25 @@ export async function countRunsByStatus(
   return { count, exact: false };
 }
 
-/** Read one run row (Run detail screen). */
+/**
+ * Read one run row (Run detail screen).
+ *
+ * `consistent` forces a strongly consistent read. Default OFF — the Run detail screen is happy
+ * with an eventually consistent row. Set it when the row is about to be used to DECIDE A WRITE
+ * against itself: the attribution repair (ADR-061) plans from this row's `microvmId`, and a stale
+ * read there both loses the credit for the job that ran and slips past the release guard.
+ */
 export async function getRun(
   repoId: number,
   runId: number,
   jobId: number,
+  consistent = false,
 ): Promise<RunRecord | undefined> {
   const res = await requireDoc().send(
     new GetCommand({
       TableName: TABLE,
       Key: { pk: runPk(repoId, runId, jobId), sk: RUN_SK },
+      ConsistentRead: consistent,
     }),
   );
   return res.Item as unknown as RunRecord | undefined;
@@ -603,13 +850,19 @@ export async function getRunFieldsByKey(
     new GetCommand({
       TableName: TABLE,
       Key: { pk, sk },
-      ProjectionExpression: 'microvmId, hookTokenHash, #s',
+      ProjectionExpression: 'microvmId, provisionedMicrovmId, hookTokenHash, #s',
       ExpressionAttributeNames: { '#s': 'status' },
     }),
   );
   if (!res.Item) return undefined;
   return {
-    microvmId: res.Item.microvmId as string | undefined,
+    // `provisionedMicrovmId` FIRST, and this order is the security property, not a preference
+    // (ADR-061). A microVM reaches the broker with the ref of the run it was PROVISIONED for, so
+    // "the VM asking through this row" is the one launched under this ref. `microvmId` is the VM
+    // that RAN this job, which under a label reshuffle is a DIFFERENT, live VM belonging to another
+    // job — resolving that would make a routine self-terminate kill someone else's running job.
+    // Falls back to `microvmId` for rows written before the split, where the two were one field.
+    microvmId: (res.Item.provisionedMicrovmId ?? res.Item.microvmId) as string | undefined,
     status: res.Item.status as RunStatus | undefined,
     hookTokenHash: res.Item.hookTokenHash as string | undefined,
   };

@@ -158,7 +158,13 @@ test('the watermark rides the same forward-only guarded write as the status', ()
 // JIT config item carrying the same hash ages out after 30 min). Pin both shapes.
 test('the stamp write mirrors the hook token hash onto the run row', () => {
   const { updateExpression, values } = buildStampUpdate('mvm-123', 'a'.repeat(64));
-  assert.equal(updateExpression, 'SET microvmId = :mid, hookTokenHash = :hth');
+  // Two id attributes with different meanings (ADR-061): `microvmId` = the VM that RAN this job
+  // (correctable by the attribution repair), `provisionedMicrovmId` = the VM launched under this
+  // row's ref (write-once; what the brokered self-terminate resolves).
+  assert.equal(
+    updateExpression,
+    'SET microvmId = :mid, provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid), hookTokenHash = :hth',
+  );
   assert.deepEqual(values, { ':mid': 'mvm-123', ':hth': 'a'.repeat(64) });
 });
 
@@ -166,7 +172,10 @@ test('a stamp with no token hash omits the attribute entirely', () => {
   // Not `:hth = undefined`: DynamoDB rejects a placeholder with no value, and an empty hash
   // would authorize nothing, stranding self-terminate on the Reaper (ADR-019 regression).
   const { updateExpression, values } = buildStampUpdate('mvm-123');
-  assert.equal(updateExpression, 'SET microvmId = :mid');
+  assert.equal(
+    updateExpression,
+    'SET microvmId = :mid, provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid)',
+  );
   assert.deepEqual(values, { ':mid': 'mvm-123' });
   assert.ok(!(':hth' in values));
 });

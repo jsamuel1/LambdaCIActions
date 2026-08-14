@@ -24,7 +24,8 @@ import type { RunRecord } from '../shared/types.js';
  * Idempotent: transitions are guarded (forward-only) so re-running the sweep is safe, and
  * terminating an already-gone VM is treated as success.
  *
- * Env: TABLE_NAME, [MAX_LIFETIME_MS], [STUCK_PROVISIONING_MS], [ORPHAN_GRACE_MS].
+ * Env: TABLE_NAME, [MAX_LIFETIME_MS], [STUCK_PROVISIONING_MS], [ORPHAN_GRACE_MS],
+ *      [REASSIGNED_GRACE_MS].
  */
 
 const lambda = new LambdaClient({});
@@ -41,6 +42,10 @@ function configFromEnv(): ReaperConfig {
       DEFAULT_REAPER_CONFIG.stuckProvisioningMs,
     ),
     orphanGraceMs: num(process.env.ORPHAN_GRACE_MS, DEFAULT_REAPER_CONFIG.orphanGraceMs),
+    reassignedGraceMs: num(
+      process.env.REASSIGNED_GRACE_MS,
+      DEFAULT_REAPER_CONFIG.reassignedGraceMs,
+    ),
   };
 }
 
@@ -104,6 +109,12 @@ export async function handler(): Promise<{
         }),
       );
       // 4. If the closed run still has a live VM (by its recorded id), terminate it too.
+      //
+      // A row released after a microVM reassignment (ADR-061) has no `microvmId` — the release
+      // cleared it precisely so it is not read as this job's compute. Its `provisionedMicrovmId`
+      // (untouched, and deliberately not read here) names a VM serving ANOTHER job, reaped by its
+      // real owner's self-terminate or the lifetime cap. Reaping from here would kill a live,
+      // unrelated job.
       if (d.run.microvmId && liveMicrovmIds.has(d.run.microvmId)) {
         await terminateMicroVM(lambda, d.run.microvmId).catch(() => {});
       }

@@ -1,4 +1,5 @@
 import type { LiveMicroVM } from '../shared/microvm.js';
+import { isAwaitingReassignment } from '../shared/runner-name.js';
 import type { RunRecord } from '../shared/types.js';
 
 /**
@@ -19,12 +20,25 @@ export interface ReaperConfig {
   stuckProvisioningMs: number;
   /** A `running` run whose microVM has vanished for this long is declared orphaned. */
   orphanGraceMs: number;
+  /**
+   * A run RELEASED after GitHub reassigned its microVM (ADR-061) is waiting for GitHub to give
+   * the job a runner — a different condition from a stuck queue, so it gets its own, longer
+   * clock before being closed.
+   *
+   * Longer because the recovery path is real and slow: the sibling jobs still hold VMs, and as
+   * each finishes GitHub can hand this job one of the *next* runners we mint for the backlog. On
+   * the 15-minute `stuckProvisioningMs` clock a released row would be failed terminally while
+   * that was still in progress — and `failed` is terminal, so the row could never record the run
+   * it then went on to have.
+   */
+  reassignedGraceMs: number;
 }
 
 export const DEFAULT_REAPER_CONFIG: ReaperConfig = {
   maxLifetimeMs: 2 * 60 * 60 * 1000, // 2h — well under the 8h microVM ceiling (spec 02)
   stuckProvisioningMs: 15 * 60 * 1000, // 15m
   orphanGraceMs: 5 * 60 * 1000, // 5m
+  reassignedGraceMs: 45 * 60 * 1000, // 45m — a label-backlog drains over several VM lifetimes
 };
 
 /** microVMs to terminate because they exceeded the lifetime cap (by `startedAt`). */
@@ -51,6 +65,11 @@ export interface RunDisposition {
  *     grace  → timed_out (the VM vanished / self-terminated)
  *   - `running` with NO persisted `microvmId` at all, past the orphan grace → timed_out
  *     (launch never stamped an id — treat as lost)
+ *   - RELEASED after a microVM reassignment (ADR-061), past `reassignedGraceMs` → timed_out
+ *     with the true reason: no runner ever took the job. Checked BEFORE the stuck-queue rule
+ *     and on its own longer clock, because the row is waiting on GitHub, not on capacity —
+ *     calling it a quota wall would send an operator to the wrong runbook entry, and the
+ *     15-minute clock would close it while the reassignment chain was still draining.
  *   - `provisioning`/`queued` older than the stuck threshold  → failed (never launched;
  *     likely a quota wall) — spec 05 stuck-queue signal.
  *
@@ -77,6 +96,23 @@ export function reconcileRuns(
           reason: `orphaned: ${detail} for run ${run.runId} after ${Math.round(
             ageMs / 1000,
           )}s`,
+        });
+      }
+    } else if (isAwaitingReassignment(run)) {
+      // `timed_out`, not `failed`: nothing about this job was wrong — it simply never got a
+      // runner. The reason has to say so in words, because the row itself carries no trace of
+      // why it is sitting in `queued`: the release cleared `microvmId` (this job ran nothing) and
+      // kept only `provisionedMicrovmId`, which names another job's live VM and is deliberately
+      // not read here or by the handler's orphan terminate (ADR-061).
+      if (ageMs > cfg.reassignedGraceMs) {
+        out.push({
+          run,
+          to: 'timed_out',
+          reason:
+            `no runner took this job in ${Math.round(ageMs / 60_000)}m after its microVM was ` +
+            `reassigned to run ${run.reassignedTo?.runId} job ${run.reassignedTo?.jobId}. ` +
+            'The job is still queued at GitHub and ingest is webhook-only, so it will not be ' +
+            're-provisioned: cancel and re-run it to emit a fresh workflow_job.queued.',
         });
       }
     } else if (run.status === 'provisioning' || run.status === 'queued') {

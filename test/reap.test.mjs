@@ -85,3 +85,78 @@ test('reconcileRuns leaves fresh provisioning runs alone', () => {
   ];
   assert.equal(reconcileRuns(runs, new Set(), cfg, NOW).length, 0);
 });
+
+// ---- released after a microVM reassignment (ADR-061) ------------------------
+// GitHub matches a JIT runner by label, not by job, so a run's VM can be given to another job.
+// The row is released back to `queued` and marked `reassignedTo`. It is waiting on GITHUB, not on
+// capacity, so the stuck-queue rule must not claim it hit a quota wall — and must not close it on
+// the 15-minute clock, which would terminally `fail` a job whose reassignment chain is still
+// draining (and `failed` is terminal, so the row could never record the run it then had).
+
+const REASSIGNED = { runId: 31201136485, jobId: 92941132890 };
+
+test('a released row is not diagnosed as a stuck queue', () => {
+  const runs = [
+    {
+      repoId: 1,
+      runId: 31242242937,
+      jobId: 93065894535,
+      status: 'queued',
+      reassignedTo: REASSIGNED,
+      updatedAt: iso(cfg.stuckProvisioningMs + 60_000), // past the stuck threshold…
+      labels: [],
+    },
+  ];
+  // …but inside its own grace, so nothing fires at all.
+  assert.equal(reconcileRuns(runs, new Set(), cfg, NOW).length, 0);
+});
+
+test('a released row past its own grace times out with the real reason', () => {
+  const runs = [
+    {
+      repoId: 1,
+      runId: 31242242937,
+      jobId: 93065894535,
+      status: 'queued',
+      reassignedTo: REASSIGNED,
+      updatedAt: iso(cfg.reassignedGraceMs + 60_000),
+      labels: [],
+    },
+  ];
+  const out = reconcileRuns(runs, new Set(), cfg, NOW);
+  assert.equal(out.length, 1);
+  // `timed_out`, not `failed`: nothing was wrong with the job — it never got a runner.
+  assert.equal(out[0].to, 'timed_out');
+  assert.match(out[0].reason, /no runner took this job/);
+  assert.match(out[0].reason, /reassigned to run 31201136485 job 92941132890/);
+  assert.ok(!/quota wall/.test(out[0].reason), out[0].reason);
+  // The reason must state the recovery, because ingest is webhook-only and will not retry.
+  assert.match(out[0].reason, /cancel and re-run/);
+});
+
+test('the reassignment grace is longer than the stuck-queue threshold', () => {
+  // If it were not, a released row would be closed by the stuck rule's clock before its own —
+  // exactly the misdiagnosis the branch exists to prevent.
+  assert.ok(cfg.reassignedGraceMs > cfg.stuckProvisioningMs);
+});
+
+test('a released row that later runs for real is reaped as an ordinary run', () => {
+  // `reassignedTo` is durable history. Once the job genuinely starts, the row owns its own VM and
+  // must be orphan-checked normally — otherwise a real stranded run would be exempt forever.
+  const runs = [
+    {
+      repoId: 1,
+      runId: 31242242937,
+      jobId: 93065894535,
+      status: 'running',
+      reassignedTo: REASSIGNED,
+      microvmId: 'microvm-later',
+      updatedAt: iso(cfg.orphanGraceMs + 60_000),
+      labels: [],
+    },
+  ];
+  const out = reconcileRuns(runs, new Set(), cfg, NOW);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].to, 'timed_out');
+  assert.match(out[0].reason, /orphaned/);
+});

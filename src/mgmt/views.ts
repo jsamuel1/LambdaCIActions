@@ -48,6 +48,22 @@ export interface RunView {
   costBasis?: CostBasis;
   /** Seconds counted as billable for the cost figure. `0` when no microVM ran. */
   billableSeconds: number;
+  /**
+   * Mis-attribution provenance (ADR-061), surfaced so a run whose numbers look odd can be
+   * EXPLAINED rather than just doubted. A JIT runner is matched by label, not by job, so under a
+   * backlog of identically-labelled jobs GitHub can hand our runner a different one:
+   *
+   *   - `attributedFrom` — this job ran on a microVM provisioned for that job, which is why its
+   *     `microvmId`/`flavor`/cost came from a provision the run row itself never performed.
+   *   - `reassignedTo` — this run's microVM went to that job, so this row is back to `queued`
+   *     with no compute of its own and no cost, however long it has existed.
+   *
+   * `provisionedMicrovmId` is deliberately NOT projected: normally it equals `microvmId`, and when
+   * it does NOT it is another job's VM — showing it here is exactly the "whose compute is this?"
+   * confusion the split exists to remove.
+   */
+  attributedFrom?: { runId: number; jobId: number };
+  reassignedTo?: { runId: number; jobId: number };
 }
 
 /**
@@ -265,6 +281,8 @@ export function toRunView(run: RunRecord, now: Date = new Date()): RunView {
     costUsd: estimateCostUsd(run, now),
     costBasis: ran ? billable.basis : undefined,
     billableSeconds: ran ? billable.seconds : 0,
+    attributedFrom: run.attributedFrom,
+    reassignedTo: run.reassignedTo,
   };
 }
 

@@ -11,7 +11,10 @@ import {
   pushToDiscoveryRequest,
   installationToDiscoveryRequests,
 } from '../discover/filter.js';
-import { putQueuedRun, transitionRun } from '../shared/run-store.js';
+import { putQueuedRun, transitionRun, getRun, attributeMicrovmToRun, releaseReassignedRun } from '../shared/run-store.js';
+import { classifyAssignment } from '../shared/runner-name.js';
+import { planAttributionRepair } from './attribution.js';
+import { emitMetrics } from '../shared/metrics.js';
 import { recordRefusal } from '../shared/refusal-store.js';
 import {
   classifyRefusal,
@@ -96,6 +99,8 @@ export const RUNNER_LABELS_TTL_MS = 30_000;
 export const WEBHOOK_SECRET_TTL_MS = 30_000;
 const QUEUE_URL = process.env.QUEUE_URL!;
 const DISCOVERY_QUEUE_URL = process.env.DISCOVERY_QUEUE_URL;
+/** Deployment environment, the one always-present metric dimension (ADR-032). */
+const LCA_ENV = process.env.LCA_ENV ?? 'dev';
 
 function json(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
   return { statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
@@ -644,6 +649,19 @@ async function handleStatusUpdate(wf: WorkflowJobEvent): Promise<void> {
     to = wf.workflow_job.conclusion === 'success' ? 'completed' : 'failed';
   }
   if (!to) return;
+
+  // Attribution repair FIRST (ADR-061), before the status write. GitHub matches a JIT runner by
+  // LABEL, not by job, so the runner we minted for job A can be handed job B — and this delivery
+  // is the only place both facts are visible at once (`runner_name` names A, the body names B).
+  //
+  // Order matters: `repairAttribution` may CREATE B's row (a job we never claimed can still land
+  // on our VM) and it credits B with the VM/flavor/launch instant. Running it before the
+  // transition means the row B's status lands on already carries its compute, so a `completed`
+  // delivery cannot produce a terminal row that is missing the cost of the VM it ran on.
+  await repairAttribution(wf).catch((err) =>
+    console.error(JSON.stringify({ msg: 'attribution repair failed', error: errMsg(err) })),
+  );
+
   try {
     await transitionRun({
       repoId: wf.repository.id,
@@ -654,6 +672,134 @@ async function handleStatusUpdate(wf: WorkflowJobEvent): Promise<void> {
     });
   } catch (err) {
     console.error(JSON.stringify({ msg: 'status transition failed', error: errMsg(err) }));
+  }
+}
+
+/**
+ * Repair run→microVM attribution when GitHub gave one of our runners a different job (ADR-061).
+ *
+ * Runs on every `in_progress`/`completed` delivery, and does nothing at all unless the delivery
+ * carries a `runner_name` that parses as OURS and names a job other than the one it is about.
+ * `in_progress` is what makes the repair timely — it fires seconds after the job starts, not at
+ * job end — while `completed` is the backstop for a lost `in_progress` delivery.
+ *
+ * The decision is `planAttributionRepair` (pure); this is its AWS shell. Writes, in order:
+ *   1. ensure a row exists for the job that actually ran (it may never have been claimed here);
+ *   2. credit it with the intended row's `microvmId`/`flavor`/`runningAt`;
+ *   3. release the intended row back to `queued` — it is still queued at GitHub with no runner,
+ *      so `running` is the false state (and the one that strands it until the Reaper).
+ *
+ * Best-effort by construction: every write is independently guarded and idempotent, so a partial
+ * repair is safe to redeliver. Bookkeeping must never fail a webhook — GitHub does not retry a
+ * `workflow_job` forever, and losing the STATUS write to save an attribution write would be a
+ * strictly worse trade.
+ */
+async function repairAttribution(wf: WorkflowJobEvent): Promise<void> {
+  // Cheap pre-check on the delivery alone, so a matched run (the overwhelming majority) costs one
+  // string parse and no DB read.
+  const actual = { runId: wf.workflow_job.run_id, jobId: wf.workflow_job.id };
+  const cls = classifyAssignment(actual, wf.workflow_job.runner_name);
+  if (cls.kind !== 'misattributed' || !cls.intended) return;
+
+  // Read the intended row for the facts to move. STRONGLY consistent: this row is about to decide
+  // two writes against itself, and Provision may still be mid-flight on it (`provisioning` → launch
+  // → stamp → `running`). A stale read would both lose the credit for the job that ran and slip the
+  // release past its `microvmId` guard (see `buildReleaseUpdate`).
+  //
+  // It may be gone (TTL'd, or a runner minted by a previous deployment) — the plan still releases,
+  // and the metric still fires, because that is how an operator learns the platform is being
+  // reshuffled at all.
+  const source = await getRun(
+    wf.repository.id,
+    cls.intended.runId,
+    cls.intended.jobId,
+    true,
+  ).catch(() => undefined);
+  const plan = planAttributionRepair(wf, source);
+  if (!plan.repair) return;
+
+  emitMetrics(
+    [{ name: 'RunsMisattributed', value: 1, unit: 'Count' }],
+    { env: LCA_ENV, ...(source?.flavor ? { flavor: source.flavor } : {}) },
+    {
+      repo: wf.repository.full_name,
+      runId: actual.runId,
+      jobId: actual.jobId,
+      intendedRunId: cls.intended.runId,
+      intendedJobId: cls.intended.jobId,
+      ...(plan.credit ? { microvmId: plan.credit.microvmId } : {}),
+    },
+  );
+  console.log(
+    JSON.stringify({
+      msg: 'microVM mis-attributed by GitHub — repairing run attribution',
+      repo: wf.repository.full_name,
+      runnerName: wf.workflow_job.runner_name,
+      ran: actual,
+      provisionedFor: cls.intended,
+      microvmId: plan.credit?.microvmId,
+      sourceStatus: source?.status,
+    }),
+  );
+
+  if (plan.ensureRow) {
+    // The job GitHub gave our VM to may never have been claimed here (its own `queued` delivery
+    // refused or lost). Create its row first: the compute DID happen on our VM, so a missing row
+    // is a missing run, not an out-of-scope one. Idempotent — an existing row is untouched.
+    //
+    // If this fails, the credit below finds no row and reports `false`, and the status write in
+    // `handleStatusUpdate` (guarded on `attribute_exists(pk)`) also no-ops — the run stays
+    // invisible. That is the PRE-EXISTING behaviour for a job we never claimed, not a regression
+    // introduced here: before this repair such a run had no row unconditionally. The ordering is
+    // still deliberate — ensure first, so the common case gains both a row and its status — and a
+    // failure is logged loudly below rather than swallowed, because on a `completed` delivery
+    // there is no later delivery to replay the plan.
+    const ensured = await putQueuedRun(plan.ensureRow).catch((err) => {
+      console.error(
+        JSON.stringify({ msg: 'ensure-row for mis-attributed job failed', error: errMsg(err) }),
+      );
+      return false;
+    });
+    if (ensured) {
+      console.log(
+        JSON.stringify({
+          msg: 'created run row for an unclaimed job that ran on our microVM',
+          runId: plan.ensureRow.runId,
+          jobId: plan.ensureRow.jobId,
+        }),
+      );
+    }
+  }
+  if (plan.credit) {
+    const credited = await attributeMicrovmToRun(plan.credit).catch((err) => {
+      console.error(JSON.stringify({ msg: 'attribute microVM failed', error: errMsg(err) }));
+      return false;
+    });
+    if (!credited) {
+      // No row to credit — the ensure above failed. The VM/cost stays unattributed until the next
+      // delivery for this job (`completed`) replays the plan.
+      console.error(
+        JSON.stringify({
+          msg: 'microVM not credited (no run row for the job that ran)',
+          ran: actual,
+          microvmId: plan.credit.microvmId,
+        }),
+      );
+    }
+  }
+  if (plan.release) {
+    const released = await releaseReassignedRun(plan.release).catch((err) => {
+      console.error(JSON.stringify({ msg: 'release reassigned run failed', error: errMsg(err) }));
+      return false;
+    });
+    if (!released) {
+      console.log(
+        JSON.stringify({
+          msg: 'intended run not released (already released, holds a different microVM, or its launch stamp landed after our read — the completed delivery replays this)',
+          provisionedFor: cls.intended,
+        }),
+      );
+    }
   }
 }
 

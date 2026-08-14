@@ -14,6 +14,17 @@ export interface WorkflowJobEvent {
     conclusion?: string | null; // set on action=completed
     /** Name of the enclosing workflow (GitHub adds this to workflow_job payloads). */
     workflow_name?: string | null;
+    /**
+     * Name of the runner GitHub actually assigned this job to (`in_progress` / `completed`
+     * only; empty string or absent while queued, and absent on a GitHub-hosted job).
+     *
+     * This is the evidence behind ADR-061. A JIT runner is matched by LABEL, not by job, so the
+     * job GitHub gives our runner need not be the job we minted it for. Our own names embed the
+     * INTENDED (runId, jobId) — see `shared/runner-name` — so comparing this against
+     * `workflow_job.id` is what detects a mis-attributed VM and lets the cost/status bookkeeping
+     * be repaired onto the job that actually ran.
+     */
+    runner_name?: string | null;
   };
   repository: {
     id: number;
@@ -197,6 +208,14 @@ export interface RunRecord {
   jobId: number;
   status: RunStatus;
   flavor?: string;
+  /**
+   * The microVM that actually **ran** this job — the id every consumer means by "this run's VM":
+   * cost eligibility, the log-stream resolver (ADR-048), Reaper orphan correlation.
+   *
+   * Stamped by Provision at launch, and **corrected** by the attribution repair when a delivery's
+   * `runner_name` proves the job ran on a VM provisioned for a different run (ADR-061). Absent on
+   * a row that was released because its own VM went to another job: it ran nothing.
+   */
   microvmId?: string;
   /**
    * SHA-256 of the run's hook capability token (ADR-021), mirrored here by `stampMicrovmId`
@@ -236,6 +255,39 @@ export interface RunRecord {
   provisioningAt?: string; // ISO8601
   /** First entry into `running`: the queue-to-start boundary and the billing start. */
   runningAt?: string; // ISO8601
+  /**
+   * Mis-attribution bookkeeping (ADR-061). GitHub matches a JIT runner by LABEL, not by job, so
+   * with several identically-labelled jobs queued it can hand this run's runner to a different
+   * one. The two fields are opposite ends of the same repair, and exactly one is ever set on a
+   * given row:
+   *
+   *   - `reassignedTo` — THIS row's microVM was taken by that job. The row is released back to
+   *     `queued` (it is still queued at GitHub) and stops being priced while it stays there.
+   *   - `attributedFrom` — THIS row ran on a microVM provisioned for that job, so it carries the
+   *     `microvmId`/`flavor`/cost that provision earned.
+   *
+   * `reassignedAt` timestamps the release. It is what tells the Reaper the row is waiting on
+   * GitHub rather than stuck behind a quota wall, so it can be closed with the true reason and
+   * on its own (longer) clock — see `reaper/reap`.
+   */
+  reassignedTo?: { runId: number; jobId: number };
+  reassignedAt?: string; // ISO8601
+  attributedFrom?: { runId: number; jobId: number };
+  /**
+   * The microVM **launched under this row's ref** (ADR-061). Written once at launch, never moved.
+   *
+   * Distinct from `microvmId`, which is the VM that actually **ran** this job. They are equal in
+   * the ordinary case and diverge whenever GitHub matched a JIT runner by label to a different
+   * job. Two readers need the launch identity specifically, and would be wrong to use `microvmId`:
+   *
+   *   - the brokered self-terminate (ADR-021). The ref a microVM holds is the ref of the run it
+   *     was PROVISIONED for, so "the VM asking through this row" is this one. Resolving `microvmId`
+   *     instead would terminate whichever VM ended up running this job — a live, unrelated VM.
+   *   - the attribution repair itself. A delivery's `runner_name` names the run a runner was minted
+   *     for; the VM that ran the delivery's job is therefore that run's LAUNCHED VM, not whatever
+   *     VM that run may itself have been credited with later in a reassignment chain.
+   */
+  provisionedMicrovmId?: string;
   updatedAt: string; // ISO8601
   /** Epoch seconds — DynamoDB TTL to age out terminal rows per retention policy. */
   ttl?: number;
