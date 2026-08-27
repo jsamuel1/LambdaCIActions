@@ -57,8 +57,55 @@ test('one token is minted per run and its hash is written to both items', () => 
   const stamp = src.indexOf('await stampMicrovmId({');
   const stashArgs = src.slice(stash, src.indexOf('});', stash));
   const stampArgs = src.slice(stamp, src.indexOf('})', stamp));
-  assert.match(stashArgs, /hookTokenHash,/, 'JIT config item must carry the hash (jitconfig)');
-  assert.match(stampArgs, /hookTokenHash,/, 'run row must mirror the hash (terminate)');
+  assert.match(
+    stashArgs,
+    /hookTokenHash,/,
+    'JIT config item must carry the hash (jitconfig)',
+  );
+  assert.match(
+    stashArgs,
+    /runnerName,/,
+    'JIT config item must authenticate the minted runner name',
+  );
+  assert.match(
+    stampArgs,
+    /hookTokenHash,/,
+    'run row must mirror the hash (terminate)',
+  );
+  assert.match(
+    stampArgs,
+    /runnerName,/,
+    'run row must retain runner identity past JIT TTL',
+  );
+});
+
+test('runner identity is reserved durably before RunMicrovm', () => {
+  const reserve = src.indexOf('await reserveProvisionedRunnerName({');
+  const launch = src.indexOf('await launchMicroVM(');
+  assert.ok(reserve > 0, 'runner-name reservation not found');
+  assert.ok(
+    reserve < launch,
+    'exact runner identity must be durable before launch',
+  );
+  const guard = src.indexOf('if (!reserved) {', reserve);
+  assert.ok(
+    guard > reserve && guard < launch,
+    'failed reservation must refuse launch',
+  );
+});
+
+test('both Provision transitions are fenced after assignment evidence', () => {
+  const transitions = [
+    ...src.matchAll(/await transitionRun\(\{([\s\S]*?)\n  \}\)/g),
+  ].map((match) => match[1]);
+  const provisioning = transitions.find((body) =>
+    /to: 'provisioning'/.test(body),
+  );
+  const running = transitions.find((body) => /to: 'running'/.test(body));
+  assert.ok(provisioning, 'provisioning transition not found');
+  assert.ok(running, 'running transition not found');
+  assert.match(provisioning, /requireProvisionOwnership: true/);
+  assert.match(running, /requireProvisionOwnership: true/);
 });
 
 test('the plaintext token is never persisted, only shipped in the launch payload', () => {

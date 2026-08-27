@@ -134,6 +134,23 @@ test('a released row past its own grace times out with the real reason', () => {
   assert.match(out[0].reason, /cancel and re-run/);
 });
 
+test('reassignment grace is anchored to reassignedAt, not later metadata writes', () => {
+  const runs = [
+    {
+      repoId: 1,
+      runId: 31242242937,
+      jobId: 93065894535,
+      status: 'queued',
+      reassignedTo: REASSIGNED,
+      reassignedAt: iso(cfg.reassignedGraceMs + 60_000),
+      // Duplicate/audit writes may refresh updatedAt; they must not postpone recovery forever.
+      updatedAt: iso(60_000),
+      labels: [],
+    },
+  ];
+  assert.equal(reconcileRuns(runs, new Set(), cfg, NOW).length, 1);
+});
+
 test('the reassignment grace is longer than the stuck-queue threshold', () => {
   // If it were not, a released row would be closed by the stuck rule's clock before its own —
   // exactly the misdiagnosis the branch exists to prevent.

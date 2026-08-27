@@ -16,7 +16,11 @@ import {
   reassignmentReason,
   RUNNER_NAME_NONCE_BYTES,
 } from '../dist/src/shared/runner-name.js';
-import { planAttributionRepair } from '../dist/src/ingest/attribution.js';
+import {
+  executeAttributionTransfer,
+  isTrustedRunnerName,
+  planAttributionRepair,
+} from '../dist/src/ingest/attribution.js';
 
 // ---- name format -----------------------------------------------------------
 
@@ -101,12 +105,44 @@ test('no runner name is unknown, not foreign — absence of evidence is not evid
   assert.equal(classifyAssignment(RAN, '   ').kind, 'unknown');
 });
 
+test('runner shape never authenticates assignment without exact mint evidence', () => {
+  const shaped = mintRunnerName(MINTED_FOR.runId, MINTED_FOR.jobId, 'b4b89214');
+  assert.equal(isTrustedRunnerName(shaped, undefined, undefined), false);
+  assert.equal(
+    isTrustedRunnerName(shaped, 'different', 'also-different'),
+    false,
+  );
+  assert.equal(isTrustedRunnerName(shaped, shaped, undefined), true);
+  assert.equal(isTrustedRunnerName(shaped, undefined, shaped), true);
+});
+
 // ---- released-row predicate ------------------------------------------------
 
 test('isAwaitingReassignment is true only while a released row is still waiting', () => {
   const to = { runId: 1, jobId: 2 };
-  assert.equal(isAwaitingReassignment({ status: 'queued', reassignedTo: to }), true);
-  assert.equal(isAwaitingReassignment({ status: 'provisioning', reassignedTo: to }), true);
+  assert.equal(
+    isAwaitingReassignment({ status: 'queued', reassignedTo: to }),
+    true,
+  );
+  assert.equal(
+    isAwaitingReassignment({ status: 'provisioning', reassignedTo: to }),
+    true,
+  );
+  assert.equal(
+    isAwaitingReassignment({ status: 'queued', reassignmentHistory: to }),
+    false,
+    'audit-only history must not look like current released state',
+  );
+  // Chain evidence can leave both directions on one row. A credited row is not awaiting GitHub,
+  // even if an older/status-racing write left it in a pre-running status.
+  assert.equal(
+    isAwaitingReassignment({
+      status: 'queued',
+      reassignedTo: to,
+      attributedFrom: { runId: 3, jobId: 4 },
+    }),
+    false,
+  );
   // Durable history: the row LATER ran for real, and that run is billable + reapable normally.
   assert.equal(isAwaitingReassignment({ status: 'running', reassignedTo: to }), false);
   assert.equal(isAwaitingReassignment({ status: 'completed', reassignedTo: to }), false);
@@ -162,10 +198,12 @@ function sourceRow(overrides = {}) {
     jobId: MINTED_FOR.jobId,
     status: 'running',
     flavor: 'python',
+    provisionedFlavor: 'python',
     microvmId: 'microvm-89816926',
     provisionedMicrovmId: 'microvm-89816926',
     labels: ['self-hosted', 'lambda-ci-python'],
     createdAt: '2026-08-08T05:50:12.000Z',
+    provisionedAt: '2026-08-08T05:50:32.945Z',
     runningAt: '2026-08-08T05:50:32.945Z',
     updatedAt: '2026-08-08T05:50:32.945Z',
     ...overrides,
@@ -211,6 +249,7 @@ test('the release targets the intended row and pins the VM id being moved', () =
   assert.equal(plan.release.jobId, MINTED_FOR.jobId);
   assert.deepEqual(plan.release.reassignedTo, RAN);
   assert.equal(plan.release.expectedMicrovmId, 'microvm-89816926');
+  assert.equal(plan.release.expectedProvisionedMicrovmId, 'microvm-89816926');
   assert.match(plan.release.reason, /reassigned by GitHub/);
 });
 
@@ -226,6 +265,31 @@ test('a source row with no recorded microVM is released but never credited', () 
   assert.equal(plan.ensureRow, undefined);
   assert.ok(plan.release);
   assert.equal(plan.release.expectedMicrovmId, undefined);
+  assert.equal(plan.release.expectedProvisionedMicrovmId, undefined);
+});
+
+test('a launch-only source credits the destination and releases against launch identity', () => {
+  const plan = planAttributionRepair(
+    delivery(),
+    sourceRow({
+      microvmId: undefined,
+      provisionedMicrovmId: 'microvm-launched',
+    }),
+  );
+  assert.equal(plan.credit.microvmId, 'microvm-launched');
+  assert.equal(plan.release.expectedMicrovmId, undefined);
+  assert.equal(plan.release.expectedProvisionedMicrovmId, 'microvm-launched');
+});
+
+test('the credit uses the immutable launch clock, not a later running status clock', () => {
+  const plan = planAttributionRepair(
+    delivery(),
+    sourceRow({
+      provisionedAt: '2026-08-08T05:50:20.000Z',
+      runningAt: '2026-08-08T05:50:32.945Z',
+    }),
+  );
+  assert.equal(plan.credit.runningAt, '2026-08-08T05:50:20.000Z');
 });
 
 test('the credit uses the LAUNCHED VM, not whatever the source was credited with', () => {
@@ -235,9 +299,15 @@ test('the credit uses the LAUNCHED VM, not whatever the source was credited with
   // review caught in the first cut of this repair.
   const plan = planAttributionRepair(
     delivery(),
-    sourceRow({ microvmId: 'microvm-someone-else', provisionedMicrovmId: 'microvm-ours' }),
+    sourceRow({
+      microvmId: 'microvm-someone-else',
+      provisionedMicrovmId: 'microvm-ours',
+      flavor: 'go',
+      provisionedFlavor: 'python',
+    }),
   );
   assert.equal(plan.credit.microvmId, 'microvm-ours');
+  assert.equal(plan.credit.flavor, 'python');
   // …and the release guard still pins what the source row currently claims to have RUN, so a stale
   // delivery cannot release a row that has since been credited with a different VM.
   assert.equal(plan.release.expectedMicrovmId, 'microvm-someone-else');
@@ -257,6 +327,60 @@ test('a vanished source row still plans the release (the false `running` is the 
   assert.equal(plan.repair, true);
   assert.equal(plan.credit, undefined);
   assert.ok(plan.release);
+});
+
+test('transfer never releases source when destination credit fails', async () => {
+  const calls = [];
+  const result = await executeAttributionTransfer(
+    planAttributionRepair(delivery(), sourceRow()),
+    {
+      ensureRun: async () => {
+        calls.push('ensure');
+        return false; // Existing row is normal; credit decides ownership.
+      },
+      creditRun: async () => {
+        calls.push('credit');
+        return false;
+      },
+      releaseRun: async () => {
+        calls.push('release');
+        return true;
+      },
+      recordReassignment: async () => {
+        calls.push('record');
+        return true;
+      },
+    },
+  );
+  assert.deepEqual(calls, ['ensure', 'credit']);
+  assert.equal(result.credited, false);
+  assert.equal(result.releaseAttempted, false);
+});
+
+test('guarded release refusal records audit evidence without a second release', async () => {
+  const calls = [];
+  const result = await executeAttributionTransfer(
+    planAttributionRepair(delivery(), sourceRow()),
+    {
+      ensureRun: async () => true,
+      creditRun: async () => {
+        calls.push('credit');
+        return true;
+      },
+      releaseRun: async () => {
+        calls.push('release');
+        return false;
+      },
+      recordReassignment: async () => {
+        calls.push('record');
+        return true;
+      },
+    },
+  );
+  assert.deepEqual(calls, ['credit', 'release', 'record']);
+  assert.equal(result.credited, true);
+  assert.equal(result.released, false);
+  assert.equal(result.reassignmentRecorded, true);
 });
 
 test('the completed delivery is a backstop for a lost in_progress, planning the same repair', () => {

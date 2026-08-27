@@ -260,7 +260,7 @@ receive msg {installation_id, repo_id, run_id, job_id, labels}
 State machine: `queued → provisioning → running → completed | failed | timed_out`.
 Transitions written to DynamoDB `Run` rows for the UI.
 
-### `running` means "a microVM launched for this job", not "this job started" (ADR-061)
+### `running` means "a microVM launched for this job", not "this job started" (ADR-054)
 
 `generate-jitconfig` mints a **runner**, not a job assignment. GitHub matches a runner to a job by
 **labels only** and then dispatches whichever queued job it likes to the next runner that appears.
@@ -269,29 +269,31 @@ One VM still drains one job (throughput is unaffected), but the row stamped `run
 belong to a job that never started — while the job that ran carries no `microvmId`, no `flavor` and
 no cost.
 
-Every later `workflow_job` delivery echoes the assigned runner's name, and our names embed the
-intended `(runId, jobId)` (`src/shared/runner-name.ts`), so the mismatch is detectable and the
-books are repaired at that seam — in Ingest, on `in_progress` (timely) and `completed` (backstop):
+Every later `workflow_job` delivery echoes assigned runner name. Name shape locates intended ids,
+but exact persisted mint evidence authenticates it: repo admins can create arbitrary runner names,
+so an `lca-*` lookalike is ignored. Provision reserves exact name on run row before launch (plus JIT
+side-store copy for early-webhook races). Ingest repairs verified mismatches on `in_progress`
+(timely) and `completed` (backstop):
 
 ```
 workflow_job in_progress|completed  {run_id, job_id, runner_name}
-  ├─ classifyAssignment(runner_name)          # match | misattributed | foreign | unknown
-  └─ if misattributed:
-       ├─ ensure a row exists for the job that RAN (create if never claimed)
-       ├─ credit it: microvmId, flavor, runningAt, attributedFrom   # OVERWRITES — GitHub's
-       │                                                            # evidence beats our stamp
-       └─ release the intended row → queued, reassignedTo/-At/reason  # guarded on its ran-VM id
-             REMOVE microvmId  (this job ran nothing)
-             KEEP provisionedMicrovmId  (its VM is alive; self-terminate resolves through here)
-  then: the ordinary status transition, unchanged
+  ├─ classifyAssignment(runner_name)          # locate candidate intended row
+  ├─ verify exact name against JIT/run-row mint evidence
+  └─ if verified misattribution:
+       ├─ ensure a row exists for the job that RAN
+       ├─ credit destination from immutable launch facts
+       └─ only after credit, release false source ownership → queued
+             guarded on ran + launched VM evidence and absence of a real assignment
+             REMOVE microvmId; KEEP provisionedMicrovmId for self-terminate
+  then: ordinary status transition
 ```
 
-Two VM ids, because one attribute was doing two jobs: `microvmId` is *the VM that **ran** this job*
-(cost, log-stream resolution, Reaper orphan correlation) and the repair corrects it;
-`provisionedMicrovmId` is *the VM launched under this row's ref*, stamped write-once, and is what
-the brokered self-terminate resolves — a VM reaches the broker with the ref of the run it was
-provisioned for, so resolving the ran-VM would let an ordinary end-of-job terminate kill another
-job's live VM.
+Two identity families move together: `microvmId` / `flavor` / `runningAt` describe VM that ran
+this job; `provisionedMicrovmId` / `provisionedFlavor` / `provisionedAt` describe VM launched under
+this row's ref. Brokered self-terminate resolves provisioned id. Provision's late stamp/status and
+stale SQS redelivery are fenced once assignment evidence exists. Reassignment chains can therefore
+record both directions without erasing genuine assigned compute; audit-only history is separate
+from current `reassignedTo` release state.
 
 This is the only backwards run transition in the platform, and it is evidence-driven: the delivery
 proves the job never started here (GitHub still lists it queued, `runner_name: ""`), so `queued` is
@@ -303,7 +305,7 @@ so a released job that no later runner picks up needs a cancel + re-run; the row
 - **Per-runner cap**: `MAX_RUNNER_LIFETIME` (default well under 8h) enforced by the runner itself and by the Reaper.
 - **Reaper λ** (EventBridge schedule): lists live microVMs (no tags on the GA API — correlates by the run store's persisted `microvmId`, ADR-015); terminates any past cap; closes `Run` rows with no live microVM (`timed_out`/`orphaned`). Backstop only — the primary teardown is the hook's self-terminate (ADR-019).
 - **Stuck-queue signal**: `Run` in `provisioning` beyond threshold ⇒ UI health warning (likely a quota wall — see [05](05-infrastructure.md)).
-- **Released after a microVM reassignment** (ADR-061): a row marked `reassignedTo` while `queued`/`provisioning` is waiting on GitHub, not on capacity. It gets its own longer clock (`REASSIGNED_GRACE_MS`, default 45m) and closes `timed_out` with the true reason — never the quota-wall verdict, and never early enough to forbid the run it may still have.
+- **Released after a microVM reassignment** (ADR-054): current `reassignedTo` release state while `queued`/`provisioning` is waiting on GitHub, not capacity. Its 45m clock is anchored to immutable `reassignedAt`, not later metadata writes. Audit-only chain history cannot trigger this branch.
 
 ## Caching & pre-warming
 

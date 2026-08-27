@@ -190,10 +190,15 @@ export async function getInstallationToken(
 }
 
 /**
- * Generate a single-use JIT runner config for one repo (ADR-003). The returned
- * `encoded_jit_config` is consumed by `run.sh --jitconfig` inside the microVM; labels and
- * work dir are fixed at mint time so the runner can't self-relabel.
+ * Generate a single-use JIT runner config for one repo (ADR-003). Returns both encoded payload
+ * consumed by the microVM and exact registered runner name used to authenticate later assignment
+ * evidence. Labels and work dir are fixed at mint time so the runner cannot self-relabel.
  */
+export interface GeneratedJitConfig {
+  encodedJitConfig: string;
+  runnerName: string;
+}
+
 export async function generateJitConfig(params: {
   appId: string;
   pem: string;
@@ -203,7 +208,7 @@ export async function generateJitConfig(params: {
   runId: number;
   jobId: number;
   labels: string[];
-}): Promise<string> {
+}): Promise<GeneratedJitConfig> {
   const token = await getInstallationToken(params.appId, params.pem, params.installationId);
   // Runner name must be unique per registration; scope it to the job. The (runId, jobId) it
   // embeds is LOAD-BEARING, not a debugging nicety: GitHub matches a JIT runner by label and
@@ -229,7 +234,7 @@ export async function generateJitConfig(params: {
       },
     },
   );
-  return body.encoded_jit_config;
+  return { encodedJitConfig: body.encoded_jit_config, runnerName: name };
 }
 
 /** Test hook. */

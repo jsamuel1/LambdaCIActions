@@ -44,8 +44,76 @@ export interface AttributionRepairPlan {
   release?: ReleaseRunInput;
 }
 
+export interface AttributionTransferDeps {
+  ensureRun: (
+    input: NonNullable<AttributionRepairPlan['ensureRow']>,
+  ) => Promise<boolean>;
+  creditRun: (input: AttributeMicrovmInput) => Promise<boolean>;
+  releaseRun: (input: ReleaseRunInput) => Promise<boolean>;
+  recordReassignment: (input: ReleaseRunInput) => Promise<boolean>;
+}
+
+export interface AttributionTransferResult {
+  ensured?: boolean;
+  creditAttempted: boolean;
+  credited: boolean;
+  releaseAttempted: boolean;
+  released?: boolean;
+  reassignmentRecorded?: boolean;
+}
+
+/**
+ * Execute a repair plan in transfer-safe order.
+ *
+ * Source release is conditional on destination credit. If the credit write cannot prove that the
+ * actual job owns the VM, the source keeps its identity and billing evidence. A guarded release
+ * refusal records only the audit edge; it never regresses a row that has since gained stronger
+ * assignment evidence.
+ */
+export async function executeAttributionTransfer(
+  plan: AttributionRepairPlan,
+  deps: AttributionTransferDeps,
+): Promise<AttributionTransferResult> {
+  const result: AttributionTransferResult = {
+    creditAttempted: plan.credit !== undefined,
+    credited: plan.credit === undefined,
+    releaseAttempted: false,
+  };
+
+  if (plan.ensureRow) result.ensured = await deps.ensureRun(plan.ensureRow);
+  if (plan.credit) result.credited = await deps.creditRun(plan.credit);
+  if (!result.credited || !plan.release) return result;
+
+  result.releaseAttempted = true;
+  result.released = await deps.releaseRun(plan.release);
+  if (!result.released) {
+    result.reassignmentRecorded = await deps.recordReassignment(plan.release);
+  }
+  return result;
+}
+
 /** Nothing to do — the common case, and cheap to return. */
 const NO_REPAIR: AttributionRepairPlan = { repair: false };
+
+/**
+ * Verify runner-name assignment evidence against something Provision actually minted.
+ *
+ * Runner names are tenant-controlled. GitHub's webhook HMAC authenticates the delivery but does
+ * not make an arbitrary `lca-*` name ours, so parse shape alone must never authorize row writes.
+ * Early webhooks use the JIT side-store; late completions use the durable launch stamp after that
+ * side-store's short TTL.
+ */
+export function isTrustedRunnerName(
+  deliveryRunnerName: string | null | undefined,
+  durableRunnerName: string | undefined,
+  jitRunnerName: string | undefined,
+): boolean {
+  if (!deliveryRunnerName) return false;
+  return (
+    deliveryRunnerName === durableRunnerName ||
+    deliveryRunnerName === jitRunnerName
+  );
+}
 
 /**
  * Decide what to repair for one status delivery.
@@ -85,6 +153,7 @@ export function planAttributionRepair(
       // that already completed on some other VM is not released at all (its status fails the
       // guard), keeping its own attribution intact.
       expectedMicrovmId: source?.microvmId,
+      expectedProvisionedMicrovmId: source?.provisionedMicrovmId,
       reason: reassignmentReason(actual),
     },
   };
@@ -109,12 +178,13 @@ export function planAttributionRepair(
       runId: actual.runId,
       jobId: actual.jobId,
       microvmId: ranOn,
-      flavor: source?.flavor,
+      // In a reassignment chain `flavor` belongs to the VM that ran this source job, while
+      // `provisionedFlavor` belongs to the source's launched VM — the one running `actual`.
+      flavor: source?.provisionedFlavor ?? source?.flavor,
       attributedFrom: intended,
-      // The intended row's watermark is the launch instant of the VM this job ran on, so it is the
-      // right billing start for the corrected attribution (see `buildAttributeUpdate` on why this
-      // is the sanctioned exception to ADR-042's write-once rule).
-      runningAt: source?.runningAt,
+      // The provision stamp's immutable launch clock survives a status/release race. Legacy rows
+      // predate it, so their `runningAt` remains the fallback.
+      runningAt: source?.provisionedAt ?? source?.runningAt,
     };
   }
 

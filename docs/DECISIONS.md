@@ -3898,7 +3898,7 @@ a billing watermark) · constrains [ADR-021](#adr-021) (how a released row still
 
 **Context**: Provision mints a single-use runner with `generate-jitconfig`, launches a microVM
 with it, and stamps the run row `running`. That last step assumes the runner will be given **the
-job it was minted for**. It will not, necessarily. `generate-jitconfig` produces a *runner*, not a
+job it was minted for**. It will not, necessarily. `generate-jitconfig` produces a _runner_, not a
 job assignment: GitHub matches a runner to a job by **labels only** (cumulative — the runner must
 advertise every label in `runs-on`) and then dispatches whichever queued job it likes to the next
 runner that appears.
@@ -3930,64 +3930,45 @@ sufficient. They are necessary and not sufficient.
 
 **Decision**: accept that we cannot choose the job, and **repair the bookkeeping from evidence**.
 
-1. **The runner name is the attribution channel.** It already embedded the intended
-   `(runId, jobId)`; GitHub echoes it back on every `workflow_job` `in_progress`/`completed`
-   delivery as `runner_name`, unchanged. `shared/runner-name` now owns that format for both mint
-   and parse (`mintRunnerName` / `parseRunnerName` / `classifyAssignment`), so the two cannot
-   drift. The parse is strict — exact prefix, four segments, decimal positive ids, fixed-length
-   hex nonce — because a customer's own self-hosted runners carry arbitrary names and every
-   downstream step is a WRITE to the row those ids address.
+1. **The runner name is the attribution channel, and exact mint evidence authenticates it.** It
+   embeds intended `(runId, jobId)`; GitHub echoes it on `in_progress`/`completed`. A strict parse
+   locates the candidate row, but never authorizes a write by itself: repo admins can register an
+   arbitrary self-hosted runner named `lca-*`, and webhook HMAC authenticates GitHub's delivery,
+   not ownership of that name. Provision persists the exact minted name in the JIT item and reserves
+   it durably on the run row **before RunMicrovm**. Repair requires equality with one of those
+   records; the JIT copy covers early webhooks and the durable copy covers completion after JIT TTL.
+   `shared/runner-name` owns mint/parse format so they cannot drift.
 2. **Detect on the status webhook, before the status write.** `in_progress` fires seconds after
    the job starts, so the repair is timely; `completed` is the backstop for a lost delivery. A
    delivery whose `runner_name` is absent (GitHub-hosted), unparseable (`foreign`), or names the
    job it is about (`match`) changes nothing.
-3. **Credit the job that actually ran.** `attributeMicrovmToRun` sets its `microvmId`, `flavor` and
-   `runningAt` from the intended run's LAUNCHED VM, plus an `attributedFrom` audit pair. These are
-   **overwrites, not `if_not_exists` fills**, and that is load-bearing: under a backlog job B has
-   its own Provision stamp (the VM we launched *for* B, now running job A), and preserving it would
-   leave B pointing at a VM it never ran while `attributedFrom` said otherwise — corrupting B's
-   cost, its log link and Reaper's correlation, and letting two rows claim one VM as the chain
-   continues. GitHub's `runner_name` is evidence about which VM *ran* the job; the row's own stamp
-   is only evidence about which VM we *launched*. Evidence wins. `runningAt` moves with the id — the
-   one sanctioned exception to ADR-042's write-once watermark, because a watermark exists to price
-   the VM the row ran on, so it cannot outlive a correction of which VM that was. If that job was
-   never claimed here (its own `queued` delivery refused or lost) the row is created first: the
-   compute happened on our VM, so a missing row is a missing run, not an out-of-scope one.
-4. **Release the row whose VM was taken, back to `queued`.** This is the one place a run row moves
-   **backwards**, and it is deliberate. Forward-only (ADR-009) exists to stop a late or duplicate
-   webhook regressing a row on no evidence; here a signed delivery has proven the job never
-   started — GitHub still lists it queued with no runner — so `running` is the false state and
-   `queued` is the true one. The row is marked `reassignedTo` + `reassignedAt` and carries an
-   operator-facing `reason`. Guarded on `status IN (running, provisioning)` **and** on the stored
-   `microvmId` still being the one being cleared, so it is idempotent under redelivery — and a row
-   that has itself already completed on some other VM is left alone, keeping its own attribution.
-   When the planner saw *no* `microvmId`, the guard is `attribute_not_exists(microvmId)` rather
-   than nothing, and the source row is read **strongly consistent**. Both halves close the same
-   race: Provision may still be mid-flight on that row (`provisioning` → launch → stamp →
-   `running`), and the plan is a point-in-time observation while the write evaluates against the
-   row as it is *now*. Unguarded, a stamp landing in between would leave the row `queued` while
-   still holding the id of the VM at that moment running the *other* job — priced here
-   (`hasRunMicrovm` reads an id on any status), with this row's log link and Reaper correlation
-   aimed at a live unrelated VM, and (because the same stale read yielded nothing to credit) no
-   attribution anywhere for the job that ran. Refusing is recoverable: the `completed` delivery
-   replays the plan from a fresh read.
-5. **Two VM ids, because one attribute was doing two jobs.** `microvmId` now means *the VM that
-   **ran** this job* (cost, log resolution, Reaper orphan correlation) and is corrected by the
-   repair; `provisionedMicrovmId`, stamped write-once at launch, means *the VM launched under this
-   row's ref*. The brokered self-terminate (ADR-021) resolves the **provisioned** id, and that
+3. **Credit the job that actually ran before releasing the source.** `attributeMicrovmToRun` sets
+   `microvmId`, `flavor`, `runningAt` and `attributedFrom` from immutable launch facts
+   (`provisionedMicrovmId`, `provisionedFlavor`, `provisionedAt`). These overwrite any launch-only
+   values already on the destination: GitHub's exact verified assignment evidence wins. Source
+   release is attempted only after destination credit succeeds, so a failed partial repair cannot
+   erase the only VM/cost identity. A missing destination row is created first.
+4. **Release only false ownership; preserve chains.** The guarded backwards transition to
+   `queued` requires provisioning/running status, no `attributedFrom`, and unchanged ran/launched VM
+   evidence (including explicit absence guards). Provision's stamp and final status writes carry
+   reciprocal assignment fences, so late launch work cannot repopulate/re-regress a repaired row;
+   stale SQS provisioning redelivery is fenced too. In a chain, one row may both run on VM C and
+   have its own VM A run job B. It keeps genuine VM C/status; only separate
+   `reassignmentHistory` audit evidence records A→B. `reassignedTo` is reserved for current released
+   state, preventing audit-only evidence from triggering Reaper timeout logic.
+5. **Two VM ids, because one attribute was doing two jobs.** `microvmId` now means _the VM that
+   **ran** this job_ (cost, log resolution, Reaper orphan correlation) and is corrected by the
+   repair; `provisionedMicrovmId`, stamped write-once at launch, means _the VM launched under this
+   row's ref_. The brokered self-terminate (ADR-021) resolves the **provisioned** id, and that
    ordering is a security property, not a preference: a microVM reaches the broker with the ref of
    the run it was provisioned for, so resolving `microvmId` would have a routine end-of-job
-   self-terminate kill whichever *other* job's live VM this row had been credited with. The release
+   self-terminate kill whichever _other_ job's live VM this row had been credited with. The release
    clears `microvmId` (this job ran nothing) and leaves `provisionedMicrovmId` untouched (its VM is
    alive and still needs to be able to terminate). `getRunFieldsByKey` falls back to `microvmId`
    for rows written before the split.
-6. **A released row gets its own Reaper clock and its own reason.** `reassignedGraceMs` (45 min,
-   `REASSIGNED_GRACE_MS`) then `timed_out` — not the 15-minute `stuck in queued (possible microVM
-   quota wall)` verdict, which would be both the wrong diagnosis and too early: the reassignment
-   chain drains over several VM lifetimes as sibling jobs finish, and `failed` is terminal, so
-   closing early would forbid the row from ever recording the run it went on to have. The reason
-   states the recovery: ingest is webhook-only, so cancel and re-run to emit a fresh
-   `workflow_job.queued`.
+6. **A released row gets its own stable Reaper clock and reason.** `reassignedGraceMs` (45 min,
+   `REASSIGNED_GRACE_MS`) is measured from `reassignedAt`, not mutable `updatedAt`, then closes
+   `timed_out` with cancel+rerun recovery. Audit-only chain edges cannot enter this branch.
 7. **No new status, no widened terminal set.** The repair is expressed entirely in the existing
    state machine plus provenance attributes, so nothing that reads `status` needs to learn a new
    value, and "terminal" still means what it meant.
@@ -3997,33 +3978,32 @@ as properties. It is how an operator learns the platform is being reshuffled at 
 rows themselves look ordinary, which is the point.
 
 **Alternatives rejected**:
-- *Bind a runner to a job at mint time.* Not an available behaviour: a JIT runner is job-agnostic
+
+- _Bind a runner to a job at mint time._ Not an available behaviour: a JIT runner is job-agnostic
   by construction, and the API exposes no job parameter.
-- *One runner per label set, dispatching jobs onto it.* That is a warm-pool architecture — it
+- _One runner per label set, dispatching jobs onto it._ That is a warm-pool architecture — it
   contradicts ADR-007's ephemeral single-use VM per job and its isolation guarantee.
-- *Leave the row `running` and let the Reaper time it out.* Today's defect: it inflates
+- _Leave the row `running` and let the Reaper time it out._ Today's defect: it inflates
   `timed_out` for a job that never ran, prices the wrong row until it fires, and leaves the real
   run unpriced.
-- *A new terminal state (`reassigned`) for the released row.* The job is genuinely still going to
+- _A new terminal state (`reassigned`) for the released row._ The job is genuinely still going to
   run; declaring it terminal would forbid recording it, and would spread a new status across every
   consumer of `status`. Explicitly what the defect report asked not to do.
-- *Poll GitHub for job→runner assignments.* Needs a sweeper the ingest path does not have, spends
+- _Poll GitHub for job→runner assignments._ Needs a sweeper the ingest path does not have, spends
   API budget per queued job, and the webhook already carries the answer for free.
 
 **Consequences**:
-- Ingest gains one conditional `GetItem` + up to three guarded writes, and only on a delivery
-  whose `runner_name` parses as ours and disagrees — zero extra work on the matched path. All of
-  it is best-effort: the status write happens regardless, because losing a status transition to
-  save a bookkeeping one is a strictly worse trade.
+
+- Ingest adds a strong run-row read plus a JIT-item identity read only for parsed mismatches, then
+  bounded guarded writes. Exact runner-name verification rejects tenant lookalikes. Status delivery
+  remains best-effort even if bookkeeping fails.
 - Ingest now needs `LCA_ENV` (for the metric's only alarmable dimension) and already had
   `grantReadWriteData` on the table, so no new permissions.
-- **Billing is attributed, not re-derived.** The repaired row bills from the intended row's
-  `runningAt` (the real launch instant) when it has no watermark of its own. A released row is
-  priced at nothing while it waits, which is correct — it consumed nothing.
-- **A backlog still does not drain by itself.** This ADR fixes the *books*, not the queue. Ingest
+- **Billing is attributed, not re-derived.** Repaired rows bill from immutable `provisionedAt` and
+  `provisionedFlavor` facts (legacy fallback: `runningAt` / `flavor`). Released rows bill nothing.
+- **A backlog still does not drain by itself.** This ADR fixes the _books_, not the queue. Ingest
   is webhook-only (no sweeper, no requeue — `rescanRepo` is workflow discovery), and `gh run rerun`
   refuses a still-queued run, so a job whose runner was taken and which no later runner picks up
   needs cancel + re-run. The released row now says exactly that instead of blaming a quota wall.
-- **The repair is only as good as `runner_name`.** A job that runs on a runner minted by a
-  *previous deployment* whose intended row has already TTL'd out (30 d dev / 90 d prod) is counted
-  and logged but cannot be credited — there is nothing left to copy from.
+- **No mint evidence, no repair.** A pre-ADR-061 runner or expired row without exact persisted
+  runner-name evidence is logged and ignored; format resemblance never authorizes cross-row writes.

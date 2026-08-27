@@ -83,7 +83,10 @@ export function reconcileRuns(
 ): RunDisposition[] {
   const out: RunDisposition[] = [];
   for (const run of activeRuns) {
-    const ageMs = now - Date.parse(run.updatedAt);
+    const ageBase = isAwaitingReassignment(run)
+      ? (run.reassignedAt ?? run.updatedAt)
+      : run.updatedAt;
+    const ageMs = now - Date.parse(ageBase);
     if (run.status === 'running') {
       const vmLive = run.microvmId !== undefined && liveMicrovmIds.has(run.microvmId);
       if (!vmLive && ageMs > cfg.orphanGraceMs) {

@@ -208,6 +208,11 @@ export interface TransitionInput {
   flavor?: string;
   microvmId?: string;
   reason?: string;
+  /**
+   * Provision-only fence (ADR-054). Once GitHub has supplied assignment evidence, Provision's
+   * late post-launch status write must not overwrite the repaired status/flavor/watermark.
+   */
+  requireProvisionOwnership?: boolean;
 }
 
 /**
@@ -273,9 +278,18 @@ export function buildTransitionUpdate(
     values[`:from${i}`] = s;
   });
 
+  let condition = `attribute_exists(pk) AND #s IN (${inNames.join(', ')})`;
+  if (input.requireProvisionOwnership) {
+    // A status webhook may arrive while Provision is still between RunMicrovm and its final write.
+    // `reassignedTo` means this row's launched VM went elsewhere; `attributedFrom` means this job
+    // is already running on someone else's VM. In either case GitHub's evidence owns the row now.
+    condition +=
+      ' AND attribute_not_exists(reassignedTo) AND attribute_not_exists(attributedFrom)';
+  }
+
   return {
     updateExpression: `SET ${setParts.join(', ')}`,
-    condition: `attribute_exists(pk) AND #s IN (${inNames.join(', ')})`,
+    condition,
     names,
     values,
   };
@@ -310,12 +324,74 @@ export async function transitionRun(input: TransitionInput): Promise<boolean> {
   }
 }
 
+export interface ReserveRunnerNameInput {
+  repoId: number;
+  runId: number;
+  jobId: number;
+  runnerName: string;
+}
+
 /**
- * Unconditionally stamp the run↔VM mapping on a run row (ADR-015/019). Separate from
- * transitionRun because the mapping must be recorded even if the status already advanced
- * (e.g. an ultra-fast job whose `completed` webhook beat the `running` transition) — the
- * hook broker reads this back at job end to self-terminate on the VM's behalf, and the
- * Reaper correlates live VMs against it. Only requires the row to exist.
+ * Persist the exact minted runner name before RunMicrovm.
+ *
+ * This is a launch prerequisite, not best-effort metadata: assignment repair uses the name to
+ * authorize cross-row writes after the short-lived JIT item expires. Retries may replace the name
+ * while no VM has launched; once launch or assignment evidence exists, the condition refuses.
+ */
+export function buildReserveRunnerNameUpdate(
+  runnerName: string,
+  now: Date = new Date(),
+): {
+  updateExpression: string;
+  condition: string;
+  names: Record<string, string>;
+  values: Record<string, unknown>;
+} {
+  return {
+    updateExpression:
+      'SET provisionedRunnerName = :runnerName, updatedAt = :now, gsi1sk = :now',
+    condition:
+      'attribute_exists(pk) AND #s = :provisioning' +
+      ' AND attribute_not_exists(provisionedMicrovmId)' +
+      ' AND attribute_not_exists(reassignedTo)' +
+      ' AND attribute_not_exists(attributedFrom)',
+    names: { '#s': 'status' },
+    values: {
+      ':runnerName': runnerName,
+      ':now': now.toISOString(),
+      ':provisioning': 'provisioning' satisfies RunStatus,
+    },
+  };
+}
+
+export async function reserveProvisionedRunnerName(
+  input: ReserveRunnerNameInput,
+): Promise<boolean> {
+  const { updateExpression, condition, names, values } =
+    buildReserveRunnerNameUpdate(input.runnerName);
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
+        UpdateExpression: updateExpression,
+        ConditionExpression: condition,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Stamp the run→launched-VM identity even if status raced ahead (ADR-015/019/053). The ordinary
+ * update fills ran-VM fields only when assignment repair has not already supplied stronger
+ * evidence; after a release it falls back to a launch-only stamp so self-termination stays bound
+ * to this row without repopulating another job's VM into `microvmId`.
  *
  * Also mirrors the run's hook capability token hash (ADR-021) onto the row. The JIT config
  * item carrying the same hash ages out after 30 min (JITCONFIG_TTL_SECONDS), but a job may
@@ -328,57 +404,159 @@ export async function stampMicrovmId(input: {
   jobId: number;
   microvmId: string;
   hookTokenHash?: string;
+  /** Exact GitHub runner name minted with this launched VM. */
+  runnerName?: string;
+  /** Flavor of this launched VM; persisted in the same fenced write as its identity. */
+  flavor?: string;
 }): Promise<boolean> {
-  const { updateExpression, values } = buildStampUpdate(input.microvmId, input.hookTokenHash);
+  const key = { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK };
+  const stamp = buildStampUpdate(
+    input.microvmId,
+    input.hookTokenHash,
+    input.flavor,
+    input.runnerName,
+  );
   try {
     await requireDoc().send(
       new UpdateCommand({
         TableName: TABLE,
-        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
-        UpdateExpression: updateExpression,
-        ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: values,
+        Key: key,
+        UpdateExpression: stamp.updateExpression,
+        ConditionExpression: stamp.condition,
+        ExpressionAttributeValues: stamp.values,
       }),
     );
     return true;
   } catch (err) {
-    if (isConditionalFailed(err)) return false; // row missing — nothing to stamp
+    if (!isConditionalFailed(err)) throw err;
+  }
+
+  // The assignment webhook can release the row before this post-launch write lands. Preserve the
+  // launch identity + capability verifier (the live VM still needs to self-terminate), but never
+  // repopulate `microvmId`: that field now belongs only to the job GitHub actually assigned.
+  const protectedStamp = buildProtectedStampUpdate(
+    input.microvmId,
+    input.hookTokenHash,
+    input.flavor,
+    input.runnerName,
+  );
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: key,
+        UpdateExpression: protectedStamp.updateExpression,
+        ConditionExpression: protectedStamp.condition,
+        ExpressionAttributeValues: protectedStamp.values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false; // row missing or no reassignment evidence
     throw err;
   }
 }
 
-/**
- * Build the stamp write's update expression (pure, so the ADR-021 mirror is unit-testable).
- * `hookTokenHash` is optional and must be OMITTED from the expression when absent rather
- * than written as undefined: a plain `SET hookTokenHash = :hth` with no value is a DynamoDB
- * validation error, and writing an empty value would strand the brokered terminate on a
- * hash that can never match (silently regressing ADR-019 to Reaper-only reaping).
- *
- * Writes the id TWICE, to two attributes with different meanings (ADR-061):
- *   - `microvmId` — the VM that RAN this job. Plain SET; the attribution repair may later correct
- *     it when GitHub proves the job ran on someone else's VM.
- *   - `provisionedMicrovmId` — the VM LAUNCHED under this row's ref. `if_not_exists`, because it
- *     is the identity the brokered self-terminate resolves and must never move once a VM exists
- *     holding this ref. (A quota-throttled redelivery re-mints and re-launches, ADR-016; the FIRST
- *     launch under this ref is the one whose VM can still be alive asking to terminate.)
- */
-export function buildStampUpdate(
+interface StampUpdate {
+  updateExpression: string;
+  condition: string;
+  values: Record<string, unknown>;
+}
+
+function buildLaunchStampParts(
   microvmId: string,
-  hookTokenHash?: string,
-): { updateExpression: string; values: Record<string, unknown> } {
+  hookTokenHash: string | undefined,
+  flavor: string | undefined,
+  runnerName: string | undefined,
+  now: Date,
+  includeRanVm: boolean,
+): { setParts: string[]; values: Record<string, unknown> } {
   const setParts = [
-    'microvmId = :mid',
+    ...(includeRanVm ? ['microvmId = if_not_exists(microvmId, :mid)'] : []),
     'provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid)',
+    'provisionedAt = if_not_exists(provisionedAt, :now)',
   ];
-  const values: Record<string, unknown> = { ':mid': microvmId };
+  const values: Record<string, unknown> = {
+    ':mid': microvmId,
+    ':now': now.toISOString(),
+  };
+  if (flavor !== undefined) {
+    // Keep both meanings. `flavor` prices the VM that ran this job and may already contain stronger
+    // assignment evidence; `provisionedFlavor` follows the immutable launched VM when a chain is
+    // repaired onto another row.
+    setParts.push('flavor = if_not_exists(flavor, :flavor)');
+    setParts.push(
+      'provisionedFlavor = if_not_exists(provisionedFlavor, :flavor)',
+    );
+    values[':flavor'] = flavor;
+  }
+  if (runnerName !== undefined) {
+    setParts.push(
+      'provisionedRunnerName = if_not_exists(provisionedRunnerName, :runnerName)',
+    );
+    values[':runnerName'] = runnerName;
+  }
   if (hookTokenHash) {
     setParts.push('hookTokenHash = :hth');
     values[':hth'] = hookTokenHash;
   }
-  return { updateExpression: `SET ${setParts.join(', ')}`, values };
+  return { setParts, values };
 }
 
-// ---- Mis-attributed microVM repair (ADR-061) -------------------------------
+/**
+ * Build the ordinary post-launch stamp (pure, so its race fences are unit-testable).
+ *
+ * Both identities and the launch clock are write-once. `microvmId` may already contain stronger
+ * GitHub assignment evidence (a sibling runner reached this job before this write), so even on the
+ * ordinary branch the launch stamp only fills an absence. `reassignedTo` blocks this branch after
+ * the row was released; `stampMicrovmId` then uses the protected launch-only write below.
+ */
+export function buildStampUpdate(
+  microvmId: string,
+  hookTokenHash?: string,
+  flavor?: string,
+  runnerName?: string,
+  now: Date = new Date(),
+): StampUpdate {
+  const { setParts, values } = buildLaunchStampParts(
+    microvmId,
+    hookTokenHash,
+    flavor,
+    runnerName,
+    now,
+    true,
+  );
+  return {
+    updateExpression: `SET ${setParts.join(', ')}`,
+    condition: 'attribute_exists(pk) AND attribute_not_exists(reassignedTo)',
+    values,
+  };
+}
+
+/** Launch-only fallback after an assignment webhook released the source row first. */
+export function buildProtectedStampUpdate(
+  microvmId: string,
+  hookTokenHash?: string,
+  flavor?: string,
+  runnerName?: string,
+  now: Date = new Date(),
+): StampUpdate {
+  const { setParts, values } = buildLaunchStampParts(
+    microvmId,
+    hookTokenHash,
+    flavor,
+    runnerName,
+    now,
+    false,
+  );
+  return {
+    updateExpression: `SET ${setParts.join(', ')}`,
+    condition: 'attribute_exists(pk) AND attribute_exists(reassignedTo)',
+    values,
+  };
+}
+
+// ---- Mis-attributed microVM repair (ADR-054) -------------------------------
 // GitHub matches a JIT runner by LABEL, not by job. With N identically-labelled jobs queued,
 // the runner we minted for job A can be handed job B. These two writes move the bookkeeping
 // onto the truth the `runner_name` on B's webhook proves, WITHOUT inventing a new status and
@@ -394,7 +572,7 @@ export interface AttributeMicrovmInput {
   flavor?: string;
   /** The job the VM was provisioned for. */
   attributedFrom: { runId: number; jobId: number };
-  /** The intended row's `runningAt` — the real launch instant, used only to FILL a gap. */
+  /** Immutable launch clock copied from `provisionedAt` (legacy fallback: `runningAt`). */
   runningAt?: string;
 }
 
@@ -493,6 +671,8 @@ export interface ReleaseRunInput {
    * with a different VM. Omit only when the row never recorded one.
    */
   expectedMicrovmId?: string;
+  /** Launch identity observed by the planner; used to distinguish no-launch from launch-only rows. */
+  expectedProvisionedMicrovmId?: string;
   reason: string;
 }
 
@@ -517,7 +697,7 @@ export interface ReleaseRunInput {
  *     orphan-close this row the moment that VM died — even though the job might by then be
  *     genuinely running on a different runner.
  *   - `provisionedMicrovmId` — KEPT, untouched. The VM launched under this row's ref is alive and
- *     its brokered self-terminate resolves through this row (ADR-021/ADR-061). Clearing it would
+ *     its brokered self-terminate resolves through this row (ADR-021/ADR-054). Clearing it would
  *     strand a live VM until the lifetime cap.
  *   - `flavor` — kept. It is what the job WILL be routed to, and support reads it on a queued row.
  *
@@ -562,15 +742,36 @@ export function buildReleaseUpdate(
     'reason = :reason',
   ];
   const removeParts = ['runningAt'];
-  let condition = 'attribute_exists(pk) AND #s IN (:running, :provisioning)';
+  // A row already credited from another provision is genuinely running on that other VM. Its own
+  // launched VM may still have gone elsewhere, but that is audit history — never a reason to erase
+  // the actual assignment or regress its status. The absence fence also catches an attribution
+  // write that races this release after the planner's read.
+  let condition =
+    'attribute_exists(pk) AND #s IN (:running, :provisioning)' +
+    ' AND attribute_not_exists(attributedFrom)';
   if (input.expectedMicrovmId !== undefined) {
     removeParts.push('microvmId');
-    condition += ' AND microvmId = :expected';
+    // Release only while the row still claims the SAME VM it provisioned. In a reassignment chain
+    // `provisionedMicrovmId` can be A while `microvmId` is C; clearing C would corrupt a genuine
+    // run merely because A was assigned to another job.
+    condition +=
+      ' AND microvmId = :expected' +
+      ' AND (provisionedMicrovmId = :expected OR attribute_not_exists(provisionedMicrovmId))';
     values[':expected'] = input.expectedMicrovmId;
+  } else if (input.expectedProvisionedMicrovmId !== undefined) {
+    // A protected post-release stamp can record launch identity without claiming that this row ran
+    // the VM. Permit that exact shape, but still fence any concurrent assigned-VM write.
+    condition +=
+      ' AND attribute_not_exists(microvmId)' +
+      ' AND provisionedMicrovmId = :expectedProvisioned';
+    values[':expectedProvisioned'] = input.expectedProvisionedMicrovmId;
   } else {
-    // We believe this row never recorded a ran-VM. Assert it, so a stamp that landed after the
-    // caller's read refuses the release instead of stranding its id on a `queued` row.
-    condition += ' AND attribute_not_exists(microvmId)';
+    // We believe this row recorded neither launch nor ran-VM. Assert both absences: a launch stamp
+    // or attribution landing after the read must refuse the release and leave a later delivery to
+    // re-plan from the new evidence.
+    condition +=
+      ' AND attribute_not_exists(microvmId)' +
+      ' AND attribute_not_exists(provisionedMicrovmId)';
   }
   return {
     updateExpression: `SET ${setParts.join(', ')} REMOVE ${removeParts.join(', ')}`,
@@ -578,6 +779,50 @@ export function buildReleaseUpdate(
     names,
     values,
   };
+}
+
+export function buildRecordReassignmentUpdate(
+  input: ReleaseRunInput,
+  now: Date = new Date(),
+): {
+  updateExpression: string;
+  condition: string;
+  values: Record<string, unknown>;
+} {
+  const values = {
+    ':to': { runId: input.reassignedTo.runId, jobId: input.reassignedTo.jobId },
+    ':now': now.toISOString(),
+    ':reason': input.reason,
+  };
+  return {
+    updateExpression:
+      'SET reassignmentHistory = :to, reassignmentHistoryAt = :now, reassignmentReason = :reason',
+    condition:
+      'attribute_exists(pk) AND (attribute_not_exists(reassignmentHistory) OR reassignmentHistory <> :to)',
+    values,
+  };
+}
+
+export async function recordReassignment(
+  input: ReleaseRunInput,
+): Promise<boolean> {
+  const { updateExpression, condition, values } =
+    buildRecordReassignmentUpdate(input);
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
+        UpdateExpression: updateExpression,
+        ConditionExpression: condition,
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false;
+    throw err;
+  }
 }
 
 /**
@@ -730,7 +975,7 @@ export async function countRunsByStatus(
  *
  * `consistent` forces a strongly consistent read. Default OFF — the Run detail screen is happy
  * with an eventually consistent row. Set it when the row is about to be used to DECIDE A WRITE
- * against itself: the attribution repair (ADR-061) plans from this row's `microvmId`, and a stale
+ * against itself: the attribution repair (ADR-054) plans from this row's `microvmId`, and a stale
  * read there both loses the credit for the job that ran and slips past the release guard.
  */
 export async function getRun(
@@ -775,6 +1020,8 @@ export interface JitConfigPayload {
   jobId: number;
   repoFullName: string;
   labels: string[];
+  /** Exact name registered by generate-jitconfig; authenticates later assignment evidence. */
+  runnerName?: string;
   /**
    * SHA-256 of the per-run hook capability token (ADR-021). Only the hash is stored; the
    * plaintext is handed to the microVM in its launch payload and never persisted. The hook
@@ -808,7 +1055,10 @@ export async function putJitConfig(
         jobId: payload.jobId,
         repoFullName: payload.repoFullName,
         labels: payload.labels,
-        ...(payload.hookTokenHash ? { hookTokenHash: payload.hookTokenHash } : {}),
+        ...(payload.runnerName ? { runnerName: payload.runnerName } : {}),
+        ...(payload.hookTokenHash
+          ? { hookTokenHash: payload.hookTokenHash }
+          : {}),
         ttl: Math.floor(now.getTime() / 1000) + JITCONFIG_TTL_SECONDS,
       },
     }),
@@ -833,6 +1083,7 @@ export async function getJitConfigByRef(ref: string): Promise<JitConfigPayload |
     jobId: i.jobId as number,
     repoFullName: i.repoFullName as string,
     labels: (i.labels as string[]) ?? [],
+    runnerName: i.runnerName as string | undefined,
     hookTokenHash: i.hookTokenHash as string | undefined,
   };
 }
@@ -857,7 +1108,7 @@ export async function getRunFieldsByKey(
   if (!res.Item) return undefined;
   return {
     // `provisionedMicrovmId` FIRST, and this order is the security property, not a preference
-    // (ADR-061). A microVM reaches the broker with the ref of the run it was PROVISIONED for, so
+    // (ADR-054). A microVM reaches the broker with the ref of the run it was PROVISIONED for, so
     // "the VM asking through this row" is the one launched under this ref. `microvmId` is the VM
     // that RAN this job, which under a label reshuffle is a DIFFERENT, live VM belonging to another
     // job — resolving that would make a routine self-terminate kill someone else's running job.

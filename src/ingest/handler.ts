@@ -11,9 +11,22 @@ import {
   pushToDiscoveryRequest,
   installationToDiscoveryRequests,
 } from '../discover/filter.js';
-import { putQueuedRun, transitionRun, getRun, attributeMicrovmToRun, releaseReassignedRun } from '../shared/run-store.js';
+import {
+  putQueuedRun,
+  transitionRun,
+  getRun,
+  getJitConfigByRef,
+  jitConfigRef,
+  attributeMicrovmToRun,
+  releaseReassignedRun,
+  recordReassignment,
+} from '../shared/run-store.js';
 import { classifyAssignment } from '../shared/runner-name.js';
-import { planAttributionRepair } from './attribution.js';
+import {
+  executeAttributionTransfer,
+  isTrustedRunnerName,
+  planAttributionRepair,
+} from './attribution.js';
 import { emitMetrics } from '../shared/metrics.js';
 import { recordRefusal } from '../shared/refusal-store.js';
 import {
@@ -701,20 +714,42 @@ async function repairAttribution(wf: WorkflowJobEvent): Promise<void> {
   const cls = classifyAssignment(actual, wf.workflow_job.runner_name);
   if (cls.kind !== 'misattributed' || !cls.intended) return;
 
-  // Read the intended row for the facts to move. STRONGLY consistent: this row is about to decide
-  // two writes against itself, and Provision may still be mid-flight on it (`provisioning` → launch
-  // → stamp → `running`). A stale read would both lose the credit for the job that ran and slip the
-  // release past its `microvmId` guard (see `buildReleaseUpdate`).
-  //
-  // It may be gone (TTL'd, or a runner minted by a previous deployment) — the plan still releases,
-  // and the metric still fires, because that is how an operator learns the platform is being
-  // reshuffled at all.
-  const source = await getRun(
+  // Name shape identifies the intended row; exact persisted mint evidence authenticates ownership.
+  // A repo admin can register an arbitrary self-hosted runner named `lca-<ids>-<nonce>`, and the
+  // webhook HMAC authenticates GitHub's delivery—not that name as ours. Never let such a runner
+  // steer writes across run rows.
+  const runnerRef = jitConfigRef(
     wf.repository.id,
     cls.intended.runId,
     cls.intended.jobId,
-    true,
-  ).catch(() => undefined);
+  );
+  const [jit, source] = await Promise.all([
+    getJitConfigByRef(runnerRef),
+    // Read the intended row for the facts to move. STRONGLY consistent: this row is about to decide
+    // writes against itself while Provision may still be mid-flight.
+    getRun(wf.repository.id, cls.intended.runId, cls.intended.jobId, true),
+  ]);
+  if (
+    !isTrustedRunnerName(
+      wf.workflow_job.runner_name?.trim(),
+      source?.provisionedRunnerName,
+      jit?.runnerName,
+    )
+  ) {
+    console.warn(
+      JSON.stringify({
+        msg: 'ignoring unverified lca-shaped runner name',
+        repo: wf.repository.full_name,
+        runnerName: wf.workflow_job.runner_name,
+        provisionedFor: cls.intended,
+      }),
+    );
+    return;
+  }
+
+  // Strong consistency plus release identity/absence guards close the launch-stamp race. The JIT
+  // item authenticates an early webhook before the durable launch stamp lands; the durable runner
+  // name authenticates `completed` after the JIT item's 30-minute TTL.
   const plan = planAttributionRepair(wf, source);
   if (!plan.repair) return;
 
@@ -742,64 +777,46 @@ async function repairAttribution(wf: WorkflowJobEvent): Promise<void> {
     }),
   );
 
-  if (plan.ensureRow) {
-    // The job GitHub gave our VM to may never have been claimed here (its own `queued` delivery
-    // refused or lost). Create its row first: the compute DID happen on our VM, so a missing row
-    // is a missing run, not an out-of-scope one. Idempotent — an existing row is untouched.
-    //
-    // If this fails, the credit below finds no row and reports `false`, and the status write in
-    // `handleStatusUpdate` (guarded on `attribute_exists(pk)`) also no-ops — the run stays
-    // invisible. That is the PRE-EXISTING behaviour for a job we never claimed, not a regression
-    // introduced here: before this repair such a run had no row unconditionally. The ordering is
-    // still deliberate — ensure first, so the common case gains both a row and its status — and a
-    // failure is logged loudly below rather than swallowed, because on a `completed` delivery
-    // there is no later delivery to replay the plan.
-    const ensured = await putQueuedRun(plan.ensureRow).catch((err) => {
-      console.error(
-        JSON.stringify({ msg: 'ensure-row for mis-attributed job failed', error: errMsg(err) }),
-      );
-      return false;
-    });
-    if (ensured) {
-      console.log(
-        JSON.stringify({
-          msg: 'created run row for an unclaimed job that ran on our microVM',
-          runId: plan.ensureRow.runId,
-          jobId: plan.ensureRow.jobId,
-        }),
-      );
-    }
+  const result = await executeAttributionTransfer(plan, {
+    ensureRun: putQueuedRun,
+    creditRun: attributeMicrovmToRun,
+    releaseRun: releaseReassignedRun,
+    recordReassignment,
+  });
+
+  if (result.ensured) {
+    console.log(
+      JSON.stringify({
+        msg: 'created run row for an unclaimed job that ran on our microVM',
+        runId: plan.ensureRow?.runId,
+        jobId: plan.ensureRow?.jobId,
+      }),
+    );
   }
-  if (plan.credit) {
-    const credited = await attributeMicrovmToRun(plan.credit).catch((err) => {
-      console.error(JSON.stringify({ msg: 'attribute microVM failed', error: errMsg(err) }));
-      return false;
-    });
-    if (!credited) {
-      // No row to credit — the ensure above failed. The VM/cost stays unattributed until the next
-      // delivery for this job (`completed`) replays the plan.
-      console.error(
-        JSON.stringify({
-          msg: 'microVM not credited (no run row for the job that ran)',
-          ran: actual,
-          microvmId: plan.credit.microvmId,
-        }),
-      );
-    }
-  }
-  if (plan.release) {
-    const released = await releaseReassignedRun(plan.release).catch((err) => {
-      console.error(JSON.stringify({ msg: 'release reassigned run failed', error: errMsg(err) }));
-      return false;
-    });
-    if (!released) {
-      console.log(
-        JSON.stringify({
-          msg: 'intended run not released (already released, holds a different microVM, or its launch stamp landed after our read — the completed delivery replays this)',
-          provisionedFor: cls.intended,
-        }),
-      );
-    }
+  if (result.creditAttempted && !result.credited) {
+    console.error(
+      JSON.stringify({
+        msg: 'microVM not credited; source retained because destination owns no compute',
+        ran: actual,
+        microvmId: plan.credit?.microvmId,
+      }),
+    );
+  } else if (plan.release && !result.releaseAttempted) {
+    console.error(
+      JSON.stringify({
+        msg: 'intended run not released because destination credit failed',
+        ran: actual,
+        provisionedFor: cls.intended,
+      }),
+    );
+  } else if (result.releaseAttempted && !result.released) {
+    console.log(
+      JSON.stringify({
+        msg: 'intended run not released (already assigned/released or launch evidence changed; recorded reassignment and left status intact)',
+        provisionedFor: cls.intended,
+        reassignmentRecorded: result.reassignmentRecorded,
+      }),
+    );
   }
 }
 

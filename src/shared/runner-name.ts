@@ -148,8 +148,9 @@ export function classifyAssignment(
 export function isAwaitingReassignment(run: {
   status: string;
   reassignedTo?: { runId: number; jobId: number };
+  attributedFrom?: { runId: number; jobId: number };
 }): boolean {
-  if (!run.reassignedTo) return false;
+  if (!run.reassignedTo || run.attributedFrom) return false;
   return run.status === 'queued' || run.status === 'provisioning';
 }
 

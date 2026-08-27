@@ -253,13 +253,19 @@ export interface RunRecord {
    * not describe a missing watermark as merely "old data".
    */
   provisioningAt?: string; // ISO8601
+  /** First successful RunMicrovm stamp; immutable launch/billing clock for this provision. */
+  provisionedAt?: string; // ISO8601
+  /** Exact runner name registered for this launched VM; verifies webhook assignment evidence. */
+  provisionedRunnerName?: string;
+  /** Flavor of the VM launched under this row's ref; follows `provisionedMicrovmId`. */
+  provisionedFlavor?: string;
   /** First entry into `running`: the queue-to-start boundary and the billing start. */
   runningAt?: string; // ISO8601
   /**
    * Mis-attribution bookkeeping (ADR-061). GitHub matches a JIT runner by LABEL, not by job, so
    * with several identically-labelled jobs queued it can hand this run's runner to a different
-   * one. The two fields are opposite ends of the same repair, and exactly one is ever set on a
-   * given row:
+   * one. The fields record both directions independently because a reassignment chain can make
+   * both true for one row:
    *
    *   - `reassignedTo` — THIS row's microVM was taken by that job. The row is released back to
    *     `queued` (it is still queued at GitHub) and stops being priced while it stays there.
@@ -272,6 +278,10 @@ export interface RunRecord {
    */
   reassignedTo?: { runId: number; jobId: number };
   reassignedAt?: string; // ISO8601
+  /** Audit-only edge when this row stayed assigned while its launched VM went elsewhere. */
+  reassignmentHistory?: { runId: number; jobId: number };
+  reassignmentHistoryAt?: string; // ISO8601
+  reassignmentReason?: string;
   attributedFrom?: { runId: number; jobId: number };
   /**
    * The microVM **launched under this row's ref** (ADR-061). Written once at launch, never moved.
