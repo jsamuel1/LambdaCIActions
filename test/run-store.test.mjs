@@ -153,20 +153,59 @@ test('the watermark rides the same forward-only guarded write as the status', ()
   assert.ok(!condition.includes('completed'));
 });
 
+test('Provision final running write is fenced once assignment repair owns the row', () => {
+  const { condition } = buildTransitionUpdate({
+    repoId: 1,
+    runId: 2,
+    jobId: 3,
+    to: 'running',
+    flavor: 'python',
+    requireProvisionOwnership: true,
+  });
+  assert.match(condition, /attribute_not_exists\(reassignedTo\)/);
+  assert.match(condition, /attribute_not_exists\(attributedFrom\)/);
+});
+
 // ADR-021: the stamp write is the ONLY place the hook capability token hash reaches the
 // durable run row, and that row is what authorizes the brokered terminate at job end (the
 // JIT config item carrying the same hash ages out after 30 min). Pin both shapes.
-test('the stamp write mirrors the hook token hash onto the run row', () => {
-  const { updateExpression, values } = buildStampUpdate('mvm-123', 'a'.repeat(64));
-  assert.equal(updateExpression, 'SET microvmId = :mid, hookTokenHash = :hth');
-  assert.deepEqual(values, { ':mid': 'mvm-123', ':hth': 'a'.repeat(64) });
+test('the stamp write preserves assignment evidence and mirrors launch authority', () => {
+  const now = new Date('2026-08-08T05:50:32.945Z');
+  const { updateExpression, condition, values } = buildStampUpdate(
+    'mvm-123',
+    'a'.repeat(64),
+    undefined,
+    undefined,
+    now,
+  );
+  assert.equal(
+    updateExpression,
+    'SET microvmId = if_not_exists(microvmId, :mid), provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid), provisionedAt = if_not_exists(provisionedAt, :now), hookTokenHash = :hth',
+  );
+  assert.equal(
+    condition,
+    'attribute_exists(pk) AND attribute_not_exists(reassignedTo)',
+  );
+  assert.deepEqual(values, {
+    ':mid': 'mvm-123',
+    ':now': now.toISOString(),
+    ':hth': 'a'.repeat(64),
+  });
 });
 
 test('a stamp with no token hash omits the attribute entirely', () => {
-  // Not `:hth = undefined`: DynamoDB rejects a placeholder with no value, and an empty hash
-  // would authorize nothing, stranding self-terminate on the Reaper (ADR-019 regression).
-  const { updateExpression, values } = buildStampUpdate('mvm-123');
-  assert.equal(updateExpression, 'SET microvmId = :mid');
-  assert.deepEqual(values, { ':mid': 'mvm-123' });
+  const now = new Date('2026-08-08T05:50:32.945Z');
+  const { updateExpression, values } = buildStampUpdate(
+    'mvm-123',
+    undefined,
+    undefined,
+    undefined,
+    now,
+  );
+  assert.equal(
+    updateExpression,
+    'SET microvmId = if_not_exists(microvmId, :mid), provisionedMicrovmId = if_not_exists(provisionedMicrovmId, :mid), provisionedAt = if_not_exists(provisionedAt, :now)',
+  );
+  assert.deepEqual(values, { ':mid': 'mvm-123', ':now': now.toISOString() });
   assert.ok(!(':hth' in values));
 });

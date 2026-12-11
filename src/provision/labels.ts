@@ -20,6 +20,20 @@
  * of a generic "launch failed". Whether the current GitHub API accepts the label is recorded
  * as an open verification item in ADR-030 — it must be confirmed against a real repo before
  * adopt mode is advertised as GA.
+ *
+ * ## Labels are necessary but NOT sufficient (ADR-061)
+ *
+ * The failures this module refuses (empty / truncated / wrong-arch label sets) are all cases
+ * where the runner would match NOTHING. Getting the labels exactly right does not, however, buy
+ * us the job we minted for: GitHub matches a JIT runner by label and then picks whichever queued
+ * job it likes among those that match. With several identically-labelled jobs queued, the runner
+ * minted here for job A can be handed job B — one VM still drains one job, so throughput is
+ * unaffected, but the run row Provision stamped `running` belongs to a job that never started.
+ *
+ * That mis-attribution is NOT repaired here (nothing at mint time can prevent it — a JIT runner
+ * is job-agnostic by construction). It is detected afterwards from the runner NAME, which GitHub
+ * echoes back on every `workflow_job` delivery: see `shared/runner-name` and ADR-061. Verbatim
+ * labels remain correct; they are simply not a claim about which job will arrive.
  */
 
 /**

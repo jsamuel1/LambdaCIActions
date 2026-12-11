@@ -149,6 +149,10 @@ export class ControlStack extends Stack {
         QUEUE_URL: queue.queueUrl,
         DISCOVERY_QUEUE_URL: discoveryQueue.queueUrl,
         TABLE_NAME: table.tableName,
+        // Ingest emits `RunsMisattributed` (ADR-061), and `env` is the one dimension every
+        // custom metric carries + the only one alarms bind to (ADR-032). Unset, the datapoint
+        // would land under `env=dev` from the code default even in prod.
+        LCA_ENV: envName,
         // Terminal-run TTL, per env (ADR-033). Every writer of run rows must agree, or the
         // row's retention would depend on which λ happened to write it last.
         RUN_RETENTION_DAYS: String(config.runRetentionDays),

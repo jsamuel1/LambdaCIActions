@@ -11,7 +11,23 @@ import {
   pushToDiscoveryRequest,
   installationToDiscoveryRequests,
 } from '../discover/filter.js';
-import { putQueuedRun, transitionRun } from '../shared/run-store.js';
+import {
+  putQueuedRun,
+  transitionRun,
+  getRun,
+  getJitConfigByRef,
+  jitConfigRef,
+  attributeMicrovmToRun,
+  releaseReassignedRun,
+  recordReassignment,
+} from '../shared/run-store.js';
+import { classifyAssignment } from '../shared/runner-name.js';
+import {
+  executeAttributionTransfer,
+  isTrustedRunnerName,
+  planAttributionRepair,
+} from './attribution.js';
+import { emitMetrics } from '../shared/metrics.js';
 import { recordRefusal } from '../shared/refusal-store.js';
 import {
   classifyRefusal,
@@ -96,6 +112,8 @@ export const RUNNER_LABELS_TTL_MS = 30_000;
 export const WEBHOOK_SECRET_TTL_MS = 30_000;
 const QUEUE_URL = process.env.QUEUE_URL!;
 const DISCOVERY_QUEUE_URL = process.env.DISCOVERY_QUEUE_URL;
+/** Deployment environment, the one always-present metric dimension (ADR-032). */
+const LCA_ENV = process.env.LCA_ENV ?? 'dev';
 
 function json(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
   return { statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
@@ -644,6 +662,19 @@ async function handleStatusUpdate(wf: WorkflowJobEvent): Promise<void> {
     to = wf.workflow_job.conclusion === 'success' ? 'completed' : 'failed';
   }
   if (!to) return;
+
+  // Attribution repair FIRST (ADR-061), before the status write. GitHub matches a JIT runner by
+  // LABEL, not by job, so the runner we minted for job A can be handed job B — and this delivery
+  // is the only place both facts are visible at once (`runner_name` names A, the body names B).
+  //
+  // Order matters: `repairAttribution` may CREATE B's row (a job we never claimed can still land
+  // on our VM) and it credits B with the VM/flavor/launch instant. Running it before the
+  // transition means the row B's status lands on already carries its compute, so a `completed`
+  // delivery cannot produce a terminal row that is missing the cost of the VM it ran on.
+  await repairAttribution(wf).catch((err) =>
+    console.error(JSON.stringify({ msg: 'attribution repair failed', error: errMsg(err) })),
+  );
+
   try {
     await transitionRun({
       repoId: wf.repository.id,
@@ -654,6 +685,138 @@ async function handleStatusUpdate(wf: WorkflowJobEvent): Promise<void> {
     });
   } catch (err) {
     console.error(JSON.stringify({ msg: 'status transition failed', error: errMsg(err) }));
+  }
+}
+
+/**
+ * Repair run→microVM attribution when GitHub gave one of our runners a different job (ADR-061).
+ *
+ * Runs on every `in_progress`/`completed` delivery, and does nothing at all unless the delivery
+ * carries a `runner_name` that parses as OURS and names a job other than the one it is about.
+ * `in_progress` is what makes the repair timely — it fires seconds after the job starts, not at
+ * job end — while `completed` is the backstop for a lost `in_progress` delivery.
+ *
+ * The decision is `planAttributionRepair` (pure); this is its AWS shell. Writes, in order:
+ *   1. ensure a row exists for the job that actually ran (it may never have been claimed here);
+ *   2. credit it with the intended row's `microvmId`/`flavor`/`runningAt`;
+ *   3. release the intended row back to `queued` — it is still queued at GitHub with no runner,
+ *      so `running` is the false state (and the one that strands it until the Reaper).
+ *
+ * Best-effort by construction: every write is independently guarded and idempotent, so a partial
+ * repair is safe to redeliver. Bookkeeping must never fail a webhook — GitHub does not retry a
+ * `workflow_job` forever, and losing the STATUS write to save an attribution write would be a
+ * strictly worse trade.
+ */
+async function repairAttribution(wf: WorkflowJobEvent): Promise<void> {
+  // Cheap pre-check on the delivery alone, so a matched run (the overwhelming majority) costs one
+  // string parse and no DB read.
+  const actual = { runId: wf.workflow_job.run_id, jobId: wf.workflow_job.id };
+  const cls = classifyAssignment(actual, wf.workflow_job.runner_name);
+  if (cls.kind !== 'misattributed' || !cls.intended) return;
+
+  // Name shape identifies the intended row; exact persisted mint evidence authenticates ownership.
+  // A repo admin can register an arbitrary self-hosted runner named `lca-<ids>-<nonce>`, and the
+  // webhook HMAC authenticates GitHub's delivery—not that name as ours. Never let such a runner
+  // steer writes across run rows.
+  const runnerRef = jitConfigRef(
+    wf.repository.id,
+    cls.intended.runId,
+    cls.intended.jobId,
+  );
+  const [jit, source] = await Promise.all([
+    getJitConfigByRef(runnerRef),
+    // Read the intended row for the facts to move. STRONGLY consistent: this row is about to decide
+    // writes against itself while Provision may still be mid-flight.
+    getRun(wf.repository.id, cls.intended.runId, cls.intended.jobId, true),
+  ]);
+  if (
+    !isTrustedRunnerName(
+      wf.workflow_job.runner_name?.trim(),
+      source?.provisionedRunnerName,
+      jit?.runnerName,
+    )
+  ) {
+    console.warn(
+      JSON.stringify({
+        msg: 'ignoring unverified lca-shaped runner name',
+        repo: wf.repository.full_name,
+        runnerName: wf.workflow_job.runner_name,
+        provisionedFor: cls.intended,
+      }),
+    );
+    return;
+  }
+
+  // Strong consistency plus release identity/absence guards close the launch-stamp race. The JIT
+  // item authenticates an early webhook before the durable launch stamp lands; the durable runner
+  // name authenticates `completed` after the JIT item's 30-minute TTL.
+  const plan = planAttributionRepair(wf, source);
+  if (!plan.repair) return;
+
+  emitMetrics(
+    [{ name: 'RunsMisattributed', value: 1, unit: 'Count' }],
+    { env: LCA_ENV, ...(source?.flavor ? { flavor: source.flavor } : {}) },
+    {
+      repo: wf.repository.full_name,
+      runId: actual.runId,
+      jobId: actual.jobId,
+      intendedRunId: cls.intended.runId,
+      intendedJobId: cls.intended.jobId,
+      ...(plan.credit ? { microvmId: plan.credit.microvmId } : {}),
+    },
+  );
+  console.log(
+    JSON.stringify({
+      msg: 'microVM mis-attributed by GitHub — repairing run attribution',
+      repo: wf.repository.full_name,
+      runnerName: wf.workflow_job.runner_name,
+      ran: actual,
+      provisionedFor: cls.intended,
+      microvmId: plan.credit?.microvmId,
+      sourceStatus: source?.status,
+    }),
+  );
+
+  const result = await executeAttributionTransfer(plan, {
+    ensureRun: putQueuedRun,
+    creditRun: attributeMicrovmToRun,
+    releaseRun: releaseReassignedRun,
+    recordReassignment,
+  });
+
+  if (result.ensured) {
+    console.log(
+      JSON.stringify({
+        msg: 'created run row for an unclaimed job that ran on our microVM',
+        runId: plan.ensureRow?.runId,
+        jobId: plan.ensureRow?.jobId,
+      }),
+    );
+  }
+  if (result.creditAttempted && !result.credited) {
+    console.error(
+      JSON.stringify({
+        msg: 'microVM not credited; source retained because destination owns no compute',
+        ran: actual,
+        microvmId: plan.credit?.microvmId,
+      }),
+    );
+  } else if (plan.release && !result.releaseAttempted) {
+    console.error(
+      JSON.stringify({
+        msg: 'intended run not released because destination credit failed',
+        ran: actual,
+        provisionedFor: cls.intended,
+      }),
+    );
+  } else if (result.releaseAttempted && !result.released) {
+    console.log(
+      JSON.stringify({
+        msg: 'intended run not released (already assigned/released or launch evidence changed; recorded reassignment and left status intact)',
+        provisionedFor: cls.intended,
+        reassignmentRecorded: result.reassignmentRecorded,
+      }),
+    );
   }
 }
 
