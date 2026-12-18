@@ -122,7 +122,7 @@ export class MgmtStack extends Stack {
 
     const fn = new NodejsFunction(this, 'MgmtFn', {
       functionName: `lca-${envName}-mgmt`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64, // arm64 everywhere (ADR-010)
       entry: path.join(SRC, 'mgmt', 'handler.ts'),
       handler: 'handler',
