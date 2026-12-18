@@ -129,6 +129,7 @@ test('run view exposes only run fields (no jit config, no secrets)', () => {
   assert.deepEqual(
     Object.keys(view).sort(),
     [
+      'attributedFrom',
       'billableSeconds',
       'costBasis',
       'costUsd',
@@ -140,6 +141,7 @@ test('run view exposes only run fields (no jit config, no secrets)', () => {
       'labels',
       'microvmId',
       'reason',
+      'reassignedTo',
       'repoFullName',
       'repoId',
       'runId',
@@ -150,6 +152,10 @@ test('run view exposes only run fields (no jit config, no secrets)', () => {
   // ADR-021: the hook capability token hash is a bearer-secret verifier and must never leave
   // the control plane, even though it now rides the same row the Reports fan-out reads.
   assert.ok(!('hookTokenHash' in view));
+  // ADR-061: `attributedFrom`/`reassignedTo` are provenance an operator needs to explain a run's
+  // numbers, so they ARE projected. `provisionedMicrovmId` is the launch-time identity the hook
+  // broker resolves, and under a reassignment it is another job's VM — so it is not.
+  assert.ok(!('provisionedMicrovmId' in view));
 });
 
 // ADR-042: Run detail and Reports must never disagree about what one run cost, so both derive
@@ -591,4 +597,79 @@ test('limit parsing clamps and falls back', () => {
   assert.equal(parseLimit('99999'), 200);
   assert.equal(parseLimit('abc'), 50);
   assert.equal(parseLimit('0'), 50);
+});
+
+// ---- mis-attributed / released rows are priced to the job that ran (ADR-061) ----
+// GitHub matches a JIT runner by label, not by job, so under a backlog the runner minted for job A
+// can be handed job B. The repair credits B with A's VM and releases A back to `queued`. The
+// property that matters for money: the VM-minute must be billed ONCE, against B.
+
+test('a released row is priced at nothing however long it waits', () => {
+  const released = {
+    repoId: 1,
+    repoFullName: 'o/r',
+    installationId: 1,
+    runId: 31242242937,
+    jobId: 93065894535,
+    status: 'queued',
+    flavor: 'python', // kept: it is what the job WILL route to
+    labels: [],
+    reassignedTo: { runId: 31201136485, jobId: 92941132890 },
+    reassignedAt: '2026-08-08T05:51:00.000Z',
+    // The VM id moved aside on release; `microvmId` is absent precisely so nothing prices it.
+    provisionedMicrovmId: 'microvm-89816926',
+    createdAt: '2026-08-08T05:50:12.000Z',
+    updatedAt: '2026-08-08T05:51:00.000Z',
+  };
+  const view = toRunView(released, new Date('2026-08-08T07:00:00.000Z')); // 70 min later
+  assert.equal(view.costUsd, undefined);
+  assert.equal(view.billableSeconds, 0);
+  assert.equal(view.costBasis, undefined);
+  // …and the row explains itself rather than looking like an inexplicable zero.
+  assert.deepEqual(view.reassignedTo, { runId: 31201136485, jobId: 92941132890 });
+});
+
+test('the job that actually ran is priced on the VM it was credited with', () => {
+  const repaired = {
+    repoId: 1,
+    repoFullName: 'o/r',
+    installationId: 1,
+    runId: 31201136485,
+    jobId: 92941132890,
+    status: 'completed',
+    flavor: 'base',
+    microvmId: 'microvm-89816926',
+    labels: [],
+    attributedFrom: { runId: 31242242937, jobId: 93065894535 },
+    createdAt: '2026-08-08T05:40:00.000Z',
+    // Credited from the intended row: the REAL launch instant, so the window is measured, not
+    // queue-to-finish wall clock (which would bill the 10 min this job spent queued).
+    runningAt: '2026-08-08T05:50:32.000Z',
+    updatedAt: '2026-08-08T05:51:58.000Z',
+  };
+  const view = toRunView(repaired);
+  assert.equal(view.costBasis, 'measured');
+  assert.equal(view.billableSeconds, 86);
+  assert.ok(view.costUsd > 0);
+  assert.deepEqual(view.attributedFrom, { runId: 31242242937, jobId: 93065894535 });
+});
+
+test("a run view never exposes another job's parked VM id", () => {
+  // `provisionedMicrovmId` here names the VM GitHub gave to another job. Surfacing it would recreate
+  // the "whose compute is this?" confusion the split exists to remove.
+  const view = toRunView({
+    repoId: 1,
+    repoFullName: 'o/r',
+    installationId: 1,
+    runId: 1,
+    jobId: 2,
+    status: 'queued',
+    labels: [],
+    reassignedTo: { runId: 3, jobId: 4 },
+    provisionedMicrovmId: 'microvm-not-mine',
+    createdAt: '2026-08-08T05:50:12.000Z',
+    updatedAt: '2026-08-08T05:51:00.000Z',
+  });
+  assert.equal(view.microvmId, undefined);
+  assert.ok(!JSON.stringify(view).includes('microvm-not-mine'));
 });

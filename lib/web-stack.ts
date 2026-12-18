@@ -165,11 +165,16 @@ export class WebStack extends Stack {
       },
       // No `errorResponses`: see the class doc — a distribution-wide rewrite would corrupt
       // the API's 403/404 responses.
-      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
       // Only meaningful together: CloudFront requires a viewer certificate for any alias,
-      // and `minimumProtocolVersion` above is inert until one is attached.
+      // and `minimumProtocolVersion` is inert until one is attached — the default cert's
+      // security policy is fixed at TLSv1, and aws-cdk-lib ≥2.279 warns when the property
+      // is set without a certificate — so all three travel together.
       ...(domain && certificate
-        ? { domainNames: [domain.hostname], certificate }
+        ? {
+            domainNames: [domain.hostname],
+            certificate,
+            minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+          }
         : {}),
     });
 

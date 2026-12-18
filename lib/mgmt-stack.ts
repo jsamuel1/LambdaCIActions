@@ -295,6 +295,10 @@ export class MgmtStack extends Stack {
         apigw.HttpMethod.POST,
         apigw.HttpMethod.PATCH,
         apigw.HttpMethod.PUT,
+        // The router declares `DELETE /api/flavors/{name}` (custom-flavor removal, ADR-040);
+        // without DELETE here API Gateway rejects the method before the λ ever sees it, so
+        // the declared route was unreachable in a deployed environment.
+        apigw.HttpMethod.DELETE,
       ],
       integration,
     });

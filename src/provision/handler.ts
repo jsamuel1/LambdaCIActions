@@ -4,7 +4,12 @@ import type { SQSEvent, SQSBatchResponse, SQSRecord } from 'aws-lambda';
 import { getParam } from '../shared/ssm.js';
 import { generateJitConfig } from '../shared/github-app.js';
 import { launchMicroVM } from '../shared/microvm.js';
-import { transitionRun, putJitConfig, stampMicrovmId } from '../shared/run-store.js';
+import {
+  transitionRun,
+  putJitConfig,
+  reserveProvisionedRunnerName,
+  stampMicrovmId,
+} from '../shared/run-store.js';
 import { hashHookToken } from '../hook/broker-core.js';
 import { redactSecret } from '../shared/redact.js';
 import { listWorkflowAnalyses } from '../shared/workflow-store.js';
@@ -86,6 +91,9 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     runId: req.runId,
     jobId: req.jobId,
     to: 'provisioning',
+    // A stale SQS delivery must not launch a second VM after GitHub assignment evidence already
+    // released or credited this row. Cancel+rerun creates a fresh GitHub job id and fresh row.
+    requireProvisionOwnership: true,
   }).catch((err) => {
     // A DB fault shouldn't silently drop the launch; log and proceed (launch is still
     // idempotency-protected by the SQS FIFO dedup id upstream).
@@ -186,6 +194,7 @@ async function provisionOne(record: SQSRecord): Promise<void> {
   const appId = await getParam(APP_ID_PARAM);
   const pem = await getParam(APP_PEM_PARAM);
   let jitConfig: string;
+  let runnerName: string;
   try {
     // Refuse BEFORE the mint if nothing survived normalization: a runner with no labels gets
     // only GitHub's automatic defaults, can never match the job, and would strand a booted
@@ -201,7 +210,7 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     // GitHub assigns a job only to a runner advertising every label in `runs-on`, so a
     // truncated set produces a VM the claimed job can never be assigned to.
     if (runnerLabels.length > MAX_JIT_LABELS) throw new TooManyRunnerLabelsError(runnerLabels);
-    jitConfig = await generateJitConfig({
+    ({ encodedJitConfig: jitConfig, runnerName } = await generateJitConfig({
       appId,
       pem,
       installationId: req.installationId,
@@ -210,7 +219,7 @@ async function provisionOne(record: SQSRecord): Promise<void> {
       runId: req.runId,
       jobId: req.jobId,
       labels: runnerLabels,
-    });
+    }));
   } catch (err) {
     // A rejected mint is usually PERMANENT (bad labels / revoked install), and retrying it
     // three times into the DLQ buys nothing but delay and noise. Classify: permanent ⇒ mark
@@ -252,8 +261,21 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     jobId: req.jobId,
     repoFullName: req.repoFullName,
     labels: req.labels,
+    runnerName,
     hookTokenHash,
   });
+  // Durable exact-name evidence is mandatory before launch. GitHub's webhook signature does not
+  // authenticate a tenant-controlled runner name; without this fence an `lca-*` lookalike could
+  // steer attribution writes after the JIT side-store expires.
+  const reserved = await reserveProvisionedRunnerName({
+    repoId: req.repoId,
+    runId: req.runId,
+    jobId: req.jobId,
+    runnerName,
+  });
+  if (!reserved) {
+    throw new Error('run lost provision ownership before microVM launch');
+  }
   const payload: RunHookPayload = {
     ref,
     region: process.env.AWS_REGION ?? 'us-west-2',
@@ -345,6 +367,8 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     jobId: req.jobId,
     microvmId,
     hookTokenHash,
+    runnerName,
+    flavor,
   }).catch((err) => {
     console.error(JSON.stringify({ msg: 'microvmId stamp failed', error: errMsg(err) }));
   });
@@ -356,6 +380,7 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     jobId: req.jobId,
     to: 'running',
     flavor,
+    requireProvisionOwnership: true,
   }).catch((err) => {
     console.error(JSON.stringify({ msg: 'running transition failed', error: errMsg(err) }));
   });

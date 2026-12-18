@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { redactLiterals } from './redact.js';
+import { mintRunnerName, RUNNER_NAME_NONCE_BYTES } from './runner-name.js';
 
 /**
  * GitHub App authentication chain (spec 01):
@@ -189,10 +190,15 @@ export async function getInstallationToken(
 }
 
 /**
- * Generate a single-use JIT runner config for one repo (ADR-003). The returned
- * `encoded_jit_config` is consumed by `run.sh --jitconfig` inside the microVM; labels and
- * work dir are fixed at mint time so the runner can't self-relabel.
+ * Generate a single-use JIT runner config for one repo (ADR-003). Returns both encoded payload
+ * consumed by the microVM and exact registered runner name used to authenticate later assignment
+ * evidence. Labels and work dir are fixed at mint time so the runner cannot self-relabel.
  */
+export interface GeneratedJitConfig {
+  encodedJitConfig: string;
+  runnerName: string;
+}
+
 export async function generateJitConfig(params: {
   appId: string;
   pem: string;
@@ -202,10 +208,18 @@ export async function generateJitConfig(params: {
   runId: number;
   jobId: number;
   labels: string[];
-}): Promise<string> {
+}): Promise<GeneratedJitConfig> {
   const token = await getInstallationToken(params.appId, params.pem, params.installationId);
-  // Runner name must be unique per registration; scope it to the job.
-  const name = `lca-${params.runId}-${params.jobId}-${crypto.randomBytes(4).toString('hex')}`;
+  // Runner name must be unique per registration; scope it to the job. The (runId, jobId) it
+  // embeds is LOAD-BEARING, not a debugging nicety: GitHub matches a JIT runner by label and
+  // may hand it a different queued job entirely, and this name — echoed back on every later
+  // `workflow_job` delivery as `runner_name` — is the only thing that makes that reshuffle
+  // recoverable. Format owned by `shared/runner-name` so mint and parse cannot drift (ADR-061).
+  const name = mintRunnerName(
+    params.runId,
+    params.jobId,
+    crypto.randomBytes(RUNNER_NAME_NONCE_BYTES).toString('hex'),
+  );
   const { body } = await githubJson<{ encoded_jit_config: string }>(
     `/repos/${params.owner}/${params.repo}/actions/runners/generate-jitconfig`,
     {
@@ -220,7 +234,7 @@ export async function generateJitConfig(params: {
       },
     },
   );
-  return body.encoded_jit_config;
+  return { encodedJitConfig: body.encoded_jit_config, runnerName: name };
 }
 
 /** Test hook. */
