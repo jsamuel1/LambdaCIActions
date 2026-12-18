@@ -33,7 +33,7 @@
     "@types/react-dom": "18.3.7",
     "aws-cdk": "^2.1151.0",
     "esbuild": "^0.28.2",
-    "jsdom": "26.1.0",
+    "jsdom": "31.3.0",
     "typescript": "^5.9.3"
   },
   "dependencies": {
