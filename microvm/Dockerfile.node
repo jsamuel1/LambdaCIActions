@@ -13,7 +13,7 @@
 # x86_64 base or the snapshot build will produce an unbootable image.
 FROM --platform=linux/arm64 ubuntu:22.04
 
-ARG RUNNER_VERSION=2.335.1
+ARG RUNNER_VERSION=2.339.1
 ARG NODE_MAJOR=24
 # Pinned Node LTS for the tool-cache entry (must be full semver — tool-cache skips a version
 # dir that isn't valid semver). Keep the major in sync with NODE_MAJOR.

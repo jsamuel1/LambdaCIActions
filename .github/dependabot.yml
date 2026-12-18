@@ -1,0 +1,53 @@
+# Dependabot: npm (grouped) + GitHub Actions.
+#
+# Groups keep the PR count sane and keep lockstep families moving together:
+#  - aws-cdk-lib / aws-cdk / constructs must bump together or synth drifts from the CLI.
+#  - @aws-sdk/* clients share smithy internals; a partial bump duplicates them in the lockfile.
+# Majors are opted out for the UI family (react 19, echarts 7+) and typescript — those are
+# deliberate migrations, not routine updates (see package.json pins).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cdk:
+        patterns:
+          - aws-cdk
+          - aws-cdk-lib
+          - constructs
+      aws-sdk:
+        patterns:
+          - "@aws-sdk/*"
+          - "@smithy/*"
+      dev-tooling:
+        patterns:
+          - typescript
+          - esbuild
+          - "@types/*"
+    ignore:
+      # Deliberate-majors lane: these need a human migration decision, not a bot PR.
+      - dependency-name: react
+        update-types: ["version-update:semver-major"]
+      - dependency-name: react-dom
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      - dependency-name: echarts
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"
