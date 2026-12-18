@@ -11,6 +11,7 @@ microvm/
   flavors.json            Flavor catalog (name, label, dockerfile, arch, size)
   Dockerfile.base         `base` flavor — Ubuntu arm64 + runner agent + run-hook
   Dockerfile.node         `node` flavor — base + Node.js LTS toolchain (npm/pnpm/yarn)
+                          + Playwright Chromium/WebKit host libs (ADR-062)
   Dockerfile.python       `python` flavor — base + CPython 3.12 (arm64)
   Dockerfile.java         `java` flavor — base + Eclipse Temurin JDK 21 LTS (aarch64)
   Dockerfile.go           `go` flavor — base + pinned Go + cgo C toolchain

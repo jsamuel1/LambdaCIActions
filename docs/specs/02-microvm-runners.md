@@ -57,7 +57,7 @@ A **flavor** = a named runner image + resource shape + label. Selected per job f
 |---|---|---|---|---|
 | `base` | `lambda-ci` | Ubuntu arm64 + runner agent | 2 / 4 GB | git, curl, common toolchain |
 | `docker` | `lambda-ci-docker` | base + dockerd (DinD) | 4 / 8 GB | Docker daemon, buildx. **Privileged** — built with `additionalOsCapabilities=ALL` + root entrypoint (ADR-020) |
-| `node` | `lambda-ci-node` | base + Node LTS + pnpm | 2 / 4 GB | Node, package managers; tool-cache prebaked |
+| `node` | `lambda-ci-node` | base + Node LTS + pnpm | 2 / 4 GB | Node, package managers; tool-cache prebaked; Playwright Chromium+WebKit host libs (ADR-062) |
 | `python` | `lambda-ci-python` | base + CPython 3.12 | 2 / 4 GB | Python + pip; tool-cache prebaked |
 | `java` | `lambda-ci-java` | base + Temurin JDK 21 LTS | 2 / 8 GB | JDK, `JAVA_HOME` set; tool-cache prebaked |
 | `go` | `lambda-ci-go` | base + pinned Go | 2 / 4 GB | Go + cgo C toolchain; tool-cache prebaked |

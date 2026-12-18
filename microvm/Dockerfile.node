@@ -54,6 +54,44 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# --- Playwright browser host libraries (ADR-062) ------------------------------------------
+# Browser E2E jobs download their *browsers* per run (`playwright install`), but the browsers'
+# HOST libraries can only come from the image: `playwright install --with-deps` /
+# `install-deps` shell out to sudo, and in-guest sudo can NEVER escalate (NoNewPrivs=1,
+# ADR-020), so a job cannot apt-get anything at run time. Without these, every
+# browserType.launch() dies with Playwright's "Host system is missing dependencies" box
+# (seen across all 44 E2E tests in pihole-agent run 50396986367).
+#
+# The list is the union of playwright-core's nativeDeps for `ubuntu22.04` chromium + webkit
+# (v1.64.0, packages/playwright-core/src/server/registry/nativeDeps.ts; the arm64 list is
+# defined upstream as a copy of the x64 one). WebKit is included deliberately: Playwright's
+# mobile device descriptors (e.g. devices['iPhone 14']) default to the webkit engine, so a
+# Chromium-only set still fails every iPhone-emulation project. Firefox is omitted — nothing
+# routes firefox jobs here and it would add ffmpeg/GTK3 on top. Three packages are additions
+# over the upstream list, each observed missing by a real webkit launch on this distro/arch
+# in that run: libflite1, libgraphene-1.0-0, libwebpmux3. Fonts are the minimal pair for
+# headless text layout (latin + fallback), not Playwright's full font set (no CJK/emoji).
+#
+# Package names are jammy's (e.g. libasound2, NOT noble's libasound2t64). Verified on
+# ubuntu:22.04 linux/arm64: resolves + installs clean, ≈570 MB on disk.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      fonts-liberation fonts-unifont \
+      gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base \
+      gstreamer1.0-plugins-good \
+      libasound2 libatk-bridge2.0-0 libatk1.0-0 libatomic1 libatspi2.0-0 libavif13 \
+      libcairo2 libcups2 libdbus-1-3 libdrm2 libegl1 libenchant-2-2 libepoxy0 libevdev2 \
+      libevent-2.1-7 libffi7 libflite1 libfontconfig1 libfreetype6 libgbm1 \
+      libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0 libglx0 libgraphene-1.0-0 \
+      libgstreamer-gl1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libgtk-4-1 \
+      libgudev-1.0-0 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libjpeg-turbo8 liblcms2-2 \
+      libmanette-0.2-0 libnotify4 libnspr4 libnss3 libopengl0 libopenjp2-7 libopus0 \
+      libpango-1.0-0 libpng16-16 libproxy1v5 libsecret-1-0 libsoup-3.0-0 \
+      libwayland-client0 libwayland-egl1 libwayland-server0 libwebpdemux2 libwebpmux3 \
+      libwoff1 libx11-6 libx264-163 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
+      libxkbcommon0 libxml2 libxrandr2 libxslt1.1 \
+    && rm -rf /var/lib/apt/lists/*
+# ----------------------------------------------------------------------------------------
+
 # --- node flavor extras -----------------------------------------------------------------
 # Enable Corepack (ships with Node) and install PINNED pnpm + yarn so Node jobs get a ready,
 # reproducible toolchain. arm64 wheels/binaries are used throughout (no x86 assumptions).
