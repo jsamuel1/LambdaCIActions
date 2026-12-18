@@ -41,6 +41,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# AWS Continuum supply-chain firewall (SSC pilot, ADR-064): preinstalled so jobs can
+# wrap package installs — `cscf npm ci`, `cscf pip install -r …`. Decisions use the
+# microVM exec role (continuum:CreatePackageDecision). Fail-open by default; flip to
+# fail-closed per workflow with CSCF_FAIL_CLOSED=1 once the audit signal is clean.
+RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
+
 # --- go flavor extras -------------------------------------------------------------------
 # setup-go caches under toolName `go` (installer.ts `toolCacheName`) and adds
 # `<cacheEntry>/bin` to PATH, so the cache entry root must hold the CONTENTS of the release

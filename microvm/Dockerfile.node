@@ -91,6 +91,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxkbcommon0 libxml2 libxrandr2 libxslt1.1 \
     && rm -rf /var/lib/apt/lists/*
 # ----------------------------------------------------------------------------------------
+# AWS Continuum supply-chain firewall (SSC pilot, ADR-064): preinstalled so jobs can
+# wrap package installs — `cscf npm ci`, `cscf pip install -r …`. Decisions use the
+# microVM exec role (continuum:CreatePackageDecision). Fail-open by default; flip to
+# fail-closed per workflow with CSCF_FAIL_CLOSED=1 once the audit signal is clean.
+RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
 
 # --- node flavor extras -----------------------------------------------------------------
 # Enable Corepack (ships with Node) and install PINNED pnpm + yarn so Node jobs get a ready,

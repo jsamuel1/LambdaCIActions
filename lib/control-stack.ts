@@ -206,6 +206,18 @@ export class ControlStack extends Stack {
         resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/lambda/microvms/*`],
       }),
     );
+    // AWS Continuum supply-chain firewall (SSC pilot, ADR-064): the `cscf` CLI baked into
+    // the runner images requests an allow/deny decision per downloaded package with these
+    // credentials. Deliberate, narrow exception to the thinnest-role rule above:
+    // CreatePackageDecision is a write-only decision request (no read of prior decisions,
+    // policies, or other tenant data) and the data-plane API has no resource-level scoping.
+    microvmExecRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ContinuumPackageDecisions',
+        actions: ['continuum:CreatePackageDecision'],
+        resources: ['*'],
+      }),
+    );
 
     // ---- Hook broker λ (ADR-021) ----
     // The control-plane mediator for everything a microVM needs from AWS: fetch its own JIT
