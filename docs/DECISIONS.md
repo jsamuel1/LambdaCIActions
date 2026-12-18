@@ -3524,7 +3524,6 @@ Two supporting choices:
   guards** are what name the leak. That is the case layer 2 exists for, and it is why the guards
   scan every file under `src/` rather than the handlers that happened to exist when they were
   written.
-||||||| f7b4e60
 ## ADR-053 — A prebaked tool cache is unproven until a real job resolves it (M5 fix)
 **Status**: Accepted (v1) · amends [ADR-039](#adr-039) (prebaked tool caches) · completes
 [ADR-049](#adr-049) (the catalog's last three flavors)
@@ -4430,3 +4429,113 @@ leave every iPhone-emulation project red.
 per ADR-047/ADR-049) and re-check cold boot stays inside the ADR-028 budget. The package
 list is pinned to playwright-core v1.64.0's registry; a future Playwright major may extend
 it (same patch-day discipline as every other pin in the flavor Dockerfiles).
+
+## ADR-063 — The Reaper reconciles the QUEUE: stranded queued jobs are re-provisioned, not just closed (M5 fix)
+**Status**: Accepted (v1) · completes [ADR-061](#adr-061) (which fixed the books but left the
+backlog), amends [ADR-012](#adr-012) (webhook-one-shot provisioning gains a scheduled backstop) ·
+adds the second sanctioned backwards transition after ADR-061's release
+
+**Context**: Ingest is **webhook-one-shot** — GitHub emits `workflow_job.queued` exactly once per
+job, and one event buys exactly one ephemeral microVM. If that VM dies *without taking its job*
+(observed live 2026-12-18: GitHub deprecated runner agent 2.335.1 and refused its sessions, so
+every VM booted, failed to register a session, and self-terminated), the job stays `queued` at
+GitHub forever: no re-delivery, no retry, nothing in the platform owns "a job exists at GitHub
+with no runner coming". Worse, the deficit is **self-sustaining** under the ADR-061 label
+cross-assignment: GitHub hands each NEW event's runner to the OLDEST matching queued job, so every
+fresh webhook's VM is consumed by the backlog and its own job joins the queue's tail — a 16-run
+backlog was standing when this was diagnosed. The Reaper already *detected* the stranded shape
+(`isAwaitingReassignment` past `reassignedGraceMs`) but only closed the DynamoDB row `timed_out`
+with a reason telling the operator to cancel + re-run by hand.
+
+Two smaller defects compounded it: `ListMicrovms` keeps TERMINATED entries visible for a while and
+the Reaper counted them as live — so it re-"terminated" the same over-cap VMs every sweep and read
+"this run's VM id is in the live set" as "its VM is alive", postponing orphan detection until the
+entry aged out of the listing.
+
+**Decision**: extend the Reaper into a **queue reconciler** (`src/reaper/reconcile.ts`). Each
+5-minute sweep:
+
+1. **Candidates come from the run store** — the `queued` rows the sweep already loads (a released
+   row, or a claim whose SQS message was lost) plus a recent page of `timed_out` rows (orphans the
+   Reaper itself closed while the job stayed queued at GitHub). Only a job we once CLAIMED has a
+   row, so the reconciler can never provision for a job the claim gates (labels, repo mode,
+   compat, runner group) refused — re-running those gates here would duplicate Ingest. `failed`
+   rows are deliberately ineligible: Provision writes `failed` for deterministic refusals
+   (unroutable flavor, bad labels), and relaunching those loops the same failure.
+2. **GitHub is the ground truth, per job.** Before acting, the sweep reads
+   `GET /repos/{owner}/{repo}/actions/jobs/{job_id}` with the App installation token and requires
+   `status: queued` with the job queued longer than `requeueGraceMs` (default 10 min,
+   `REQUEUE_GRACE_MS`). A per-job read rather than the repo-wide `runs?status=queued` listing,
+   because the candidate set is already known from the run store, a queued job inside a
+   partially-started run is invisible to the run-status filter (its run is `in_progress`), and the
+   API budget is one read per candidate instead of one per repo plus one per queued run.
+   `actions:read` is covered by the App's existing `actions:write` (ADR-041) — **no new GitHub
+   permission**.
+3. **Recovery is RE-PROVISION through the one provisioning path, not cancel + re-run.** The row is
+   reset by a single guarded write (`requeueRunForReprovision`) — back to `queued`, launch
+   identity (`microvmId`, `provisionedMicrovmId`, `provisionedAt`, `provisionedRunnerName`,
+   `provisionedFlavor`, `hookTokenHash`), `runningAt`, `reassignedTo/At` and the terminal `ttl`
+   all REMOVEd, because every launch prerequisite in Provision is fenced on their absence — and
+   the ordinary `ProvisionRequest` is re-enqueued onto the FIFO queue with Ingest's own dedupe
+   key. The replacement VM then goes through exactly the mint/launch/stamp path, fences, metrics
+   and attribution repair a first provision does. Run identity is preserved: the job keeps its
+   GitHub run/job ids, its history, and its sibling jobs — where cancel + re-run (the alternative
+   the old reason text prescribed) cancels the *whole run*, killing sibling jobs that are mid-run
+   on live VMs, and needs `actions:write` semantics we'd rather not exercise automatically.
+4. **Bounded and idempotent.** Per sweep: at most `maxRequeuesPerSweep` (default 5,
+   `MAX_REQUEUES_PER_SWEEP`) replacements — a backlog drains gradually instead of stampeding the
+   microVM quota live jobs are using — and at most 15 GitHub reads. Per job: at most
+   `MAX_JOB_REQUEUES` (3) automatic replacements ever, and never two inside one grace period; both
+   are **conditions on the write** (`requeueCount`, `requeuedAt`), not sweep-local state, so a
+   crashed sweep or a concurrent writer cannot double-provision. Oldest row first, because GitHub
+   assigns a new runner to the oldest matching queued job anyway — each replacement VM is most
+   likely to be handed the very job it was minted for.
+5. **Never while any of the row's VMs is live.** Requeue is refused while `microvmId` OR
+   `provisionedMicrovmId` is in the live fleet. For a released row this is load-bearing beyond "a
+   runner may be coming": its launched VM is alive serving ANOTHER job, and the requeue rewrites
+   the row's `hookTokenHash` and clears `provisionedMicrovmId` — the two things that VM's brokered
+   self-terminate resolves through (ADR-021). Waiting the few minutes until that VM finishes and
+   vanishes costs one sweep; stranding a live VM until the 2-hour lifetime cap costs real money.
+6. **The live fleet is now actually the live fleet.** `isLiveMicroVM` filters
+   TERMINATED/TERMINATING listings out of the sweep's working set (unknown states stay live —
+   fail safe), which both silences the re-terminate noise and stops a dead-but-listed VM from
+   deferring orphan closes and requeues.
+7. **Observable.** Every replacement emits `RequeuedJobs` (EMF, `env` dimension, run/job/repo as
+   properties — ADR-032; the metric lives in the existing `LambdaCIActions` namespace rather than
+   a new `LCA/Reconciler` one so it shares the env rollup alarms bind to) plus a structured log
+   line with the attempt count and the job's queue age. The 45-minute `timed_out` close (ADR-061)
+   remains as the last backstop and its reason now points at the reconciler's cap instead of
+   demanding a manual cancel + re-run as the only path.
+
+**Alternatives rejected**:
+
+- _Cancel + re-run via the API._ Destroys run identity (new attempt, new job ids), cancels
+  sibling jobs sharing the run — including ones mid-flight on healthy VMs — and automates a
+  destructive `actions:write` operation where a constructive one (mint another runner) suffices.
+  Kept as the documented *manual* remedy past the requeue cap, where something else is wrong.
+- _Resynthesize the webhook / call Ingest._ The claim was already decided once; re-entering
+  through the claim gates adds re-refusal paths for a job we know we own. The SQS queue is the
+  narrower, idempotent seam, and the run row already carries everything `ProvisionRequest` needs.
+- _Drive from `GET /actions/runs?status=queued` per repo._ Catches jobs with no run row — but
+  those are jobs we never claimed and must not provision; for everything else it spends more API
+  budget and still misses queued jobs inside `in_progress` runs (see Decision 2).
+- _Let Provision accept terminal/released rows instead of resetting them._ Every launch fence
+  (`reserveProvisionedRunnerName`, `stampMicrovmId`, `requireProvisionOwnership`) exists to stop
+  exactly that write pattern; weakening them for a special caller re-opens the ADR-054 races for
+  all callers. One guarded reset keeps the fences universal.
+
+**Consequences**:
+
+- The Reaper gains GitHub App credentials (`ssm:GetParameter` on `app-id`/`app-pem`),
+  `sqs:SendMessage` on the provisioning queue, and `LCA_ENV` — wired in `ControlStack`. With the
+  env absent the reconciler skips with one log line, so a half-updated deployment degrades to the
+  old behaviour rather than erroring every 5 minutes.
+- A requeued row's phase watermarks restart: `runningAt` is cleared with the launch identity, so
+  billing prices only the VM that actually serves the job (same rule as the ADR-061 release).
+  `requeuedAt`/`requeueCount` are new row attributes; readers that don't know them ignore them.
+- A job can now consume up to 1 + `MAX_JOB_REQUEUES` VMs over its lifetime. The caps and the
+  GitHub `queued` confirmation bound the spend; a job that exhausts the cap gets the old
+  `timed_out` + cancel-and-re-run reason.
+- The stuck-queue rule (15 min → `failed`, "quota wall") rarely fires for lost messages anymore:
+  the reconciler usually requeues at ~10 min, refreshing `updatedAt`. Genuine quota walls still
+  reach it because a quota-refused launch leaves the row `provisioning` (not reconciler-eligible).

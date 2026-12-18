@@ -284,6 +284,16 @@ export interface RunRecord {
   reassignmentReason?: string;
   attributedFrom?: { runId: number; jobId: number };
   /**
+   * Reconciler bookkeeping (ADR-063). The Reaper's queue reconciler re-provisions a job that
+   * GitHub still lists as `queued` after our VM died or was reassigned — the webhook-one-shot
+   * gap where GitHub never re-emits `workflow_job.queued`. `requeuedAt` is the instant of the
+   * most recent requeue (it is also the per-job cooldown clock: a row is never requeued twice
+   * within one grace period) and `requeueCount` caps total automatic replacements per job, so a
+   * job that something else is wrong with cannot mint a VM per sweep forever.
+   */
+  requeuedAt?: string; // ISO8601
+  requeueCount?: number;
+  /**
    * The microVM **launched under this row's ref** (ADR-061). Written once at launch, never moved.
    *
    * Distinct from `microvmId`, which is the VM that actually **ran** this job. They are equal in

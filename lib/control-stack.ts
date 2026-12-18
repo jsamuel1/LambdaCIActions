@@ -426,11 +426,31 @@ export class ControlStack extends Stack {
       environment: {
         TABLE_NAME: table.tableName,
         RUN_RETENTION_DAYS: String(config.runRetentionDays),
+        // Queue reconciler (ADR-063): confirm a candidate job is still queued at GitHub (App
+        // installation token) and re-enqueue it onto the ordinary provisioning queue. The
+        // reconciler emits `RequeuedJobs` under the env dimension (ADR-032).
+        APP_ID_PARAM: `${ssmPrefix}/github/app-id`,
+        APP_PEM_PARAM: `${ssmPrefix}/github/app-pem`,
+        PROVISION_QUEUE_URL: queue.queueUrl,
+        LCA_ENV: envName,
       },
     });
     // Reaper reads/updates run rows (incl. the status GSI) and lists/terminates VMs.
     // Correlation is by the run store's persisted microvmId, not tags (ADR-015).
     table.grantReadWriteData(reaper);
+    // Queue reconciler (ADR-063): re-enqueue a stranded job's provisioning message…
+    queue.grantSendMessages(reaper);
+    // …and read the App credentials to ask GitHub whether the job is genuinely still queued.
+    reaper.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadAppCredentialsForReconciler',
+        actions: ['ssm:GetParameter'],
+        resources: [
+          paramArn(`${ssmPrefix}/github/app-id`),
+          paramArn(`${ssmPrefix}/github/app-pem`),
+        ],
+      }),
+    );
     reaper.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'ListMicroVMs',

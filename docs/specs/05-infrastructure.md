@@ -215,7 +215,7 @@ Least privilege per Lambda:
 |---|---|
 | Ingest | read webhook secret; `sqs:SendMessage`; `dynamodb:PutItem/UpdateItem` (installations, runs) |
 | Provision | read app-pem + image ARNs; mint GitHub tokens (network egress); launch/terminate microVMs (region-scoped — the GA API can't tag VMs, ADR-015); write runs |
-| Reaper | list live microVMs + terminate orphans (by run-store `microvmId`); update run rows |
+| Reaper | list live microVMs + terminate orphans (by run-store `microvmId`); update run rows; queue reconciler (ADR-063): read app-id/app-pem (`ssm:GetParameter`) to confirm a candidate job is still queued at GitHub, and `sqs:SendMessage` on the provisioning queue to re-enqueue it |
 | Hook broker | `dynamodb:GetItem` on the run table (no Query/Scan, no index); `lambda:TerminateMicrovm` (region-scoped). Called ONLY by microVMs, token-gated to the caller's own run; 20 reserved concurrent executions (ADR-021) |
 | microVM exec role | its own log group; `lambda:InvokeFunction` on the hook broker ARN. **Nothing else** — no DynamoDB, no microVM control (ADR-021) |
 | Mgmt API | read the shared table + run log group; `dynamodb:UpdateItem` (config only — no Put/Delete); `sqs:SendMessage` on the discovery queue; read ONLY its own OAuth/session secrets plus the two **non-secret** config params it reports as effective values (`config/runner-labels`, `config/platform-admins`); `ssm:DescribeParameters` for presence checks; `lambda:InvokeFunction` on the App-config broker ARN and nothing else. **No** token minting, **no** microVM launch/terminate, **no** `iam:PassRole`, **no** access to the App PEM, **no** `ssm:PutParameter` of any kind (ADR-025 + ADR-034, asserted in `test/mgmt-stack.test.mjs`) |
@@ -254,7 +254,10 @@ template, so re-widening the role fails the build.
 - **Metrics** (M5, ADR-032): emitted as **CloudWatch EMF log lines**, not `PutMetricData` — no
   extra hot-path API call and no `cloudwatch:PutMetricData` grant on any Lambda. Namespace
   `LambdaCIActions`; today's metrics are `RunsProvisioned`, `ProvisionLatency`,
-  `ProvisionFailures` and `QuotaThrottles`. Two dimension sets are published per datum: the full
+  `ProvisionFailures`, `QuotaThrottles`, `RunsMisattributed` (ADR-061) and `RequeuedJobs` (one
+  per stranded queued job the Reaper's queue reconciler re-provisioned, ADR-063 — a steady
+  nonzero rate means VMs are dying without taking their jobs; read the reaper log for why).
+  Two dimension sets are published per datum: the full
   set (`env` + `flavor`/`via`/`kind`) for drill-down, and an **`env`-only rollup that alarms
   bind to** (CloudWatch does not aggregate across dimensions — an alarm on a set that is never
   published stays at `INSUFFICIENT_DATA`, i.e. silently dead). Repo/run/job/microVM ids ride as

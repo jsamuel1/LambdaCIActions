@@ -66,6 +66,27 @@ export interface LiveMicroVM {
 }
 
 /**
+ * States in which a listed microVM is GONE — no longer (and never again) serving anything.
+ *
+ * `ListMicrovms` keeps terminated VMs visible for a while, so the raw listing is NOT "the live
+ * fleet". Treating those entries as live had two consequences (ADR-063): the Reaper re-"terminated"
+ * every TERMINATED-but-still-listed over-cap VM on every sweep (noise, and a wasted API call per VM
+ * per 5 minutes), and — worse — orphan detection and the queue reconciler both read "this run's VM
+ * id is in the live set" as "its VM is alive", postponing recovery until the entry aged out of the
+ * listing.
+ *
+ * `TERMINATING` counts as gone for the same reason on both read sides: it cannot take or continue a
+ * job, and terminating it again buys nothing. Unknown states stay LIVE (fail safe: never declare a
+ * VM dead on a state we do not recognize).
+ */
+const GONE_MICROVM_STATES: ReadonlySet<string> = new Set(['TERMINATED', 'TERMINATING']);
+
+/** Whether a listed microVM should be treated as part of the live fleet. */
+export function isLiveMicroVM(vm: Pick<LiveMicroVM, 'state'>): boolean {
+  return !GONE_MICROVM_STATES.has(vm.state);
+}
+
+/**
  * Minimal structural type for the SDK command constructor so we don't hard-depend on an
  * export that may not exist at compile time. At runtime we resolve the real command from
  * the installed SDK; the cast is contained here.

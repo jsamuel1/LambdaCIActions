@@ -851,6 +851,146 @@ export async function releaseReassignedRun(input: ReleaseRunInput): Promise<bool
   }
 }
 
+// ---- Stranded-queued-job requeue (ADR-063) ----------------------------------
+// Ingest is webhook-one-shot: GitHub emits `workflow_job.queued` exactly once, so a job whose
+// microVM died without taking it (or was reassigned, ADR-061) stays queued at GitHub forever.
+// The Reaper's queue reconciler verifies such a job is STILL queued at GitHub and then resets its
+// row so the ordinary provisioning path can run again. This is the write that makes the second
+// provision possible at all: Provision's launch prerequisites (`reserveProvisionedRunnerName`,
+// `stampMicrovmId`) are fenced on the ABSENCE of launch evidence, so a row still carrying its
+// first launch's identity can never be provisioned twice.
+
+/** Hard cap on automatic re-provisions per job (ADR-063). Past it, cancel + re-run is the remedy. */
+export const MAX_JOB_REQUEUES = 3;
+
+export interface RequeueRunInput {
+  repoId: number;
+  runId: number;
+  jobId: number;
+  /** Operator-facing reason recorded on the row (why it was requeued). */
+  reason: string;
+  /**
+   * Per-job cooldown floor (ISO). The write refuses if `requeuedAt` is at/after this instant, so
+   * a job is requeued at most once per grace period even if the sweep re-selects it (e.g. the
+   * SQS send failed, or provisioning is slow). ISO-8601 compares correctly as a string.
+   */
+  cooldownFloor: string;
+  /** Cap on total requeues for this job; defaults to {@link MAX_JOB_REQUEUES}. */
+  maxRequeues?: number;
+}
+
+/**
+ * Build the guarded requeue write (pure, so the fences are unit-testable).
+ *
+ * This is the SECOND sanctioned backwards move in the state machine (the first is
+ * `buildReleaseUpdate`, ADR-061), and it is justified the same way: the forward-only rule exists
+ * to stop a late/duplicate webhook from regressing a row on no evidence, while this write is made
+ * only after the caller verified — via the GitHub API, authenticated as the App — that the job is
+ * genuinely still `queued` with no runner. `queued` is the TRUE state; the row's `timed_out` (or
+ * its released-`queued`-with-`reassignedTo` shape) is the stale one.
+ *
+ * What is cleared, and why:
+ *   - launch identity (`microvmId`, `provisionedMicrovmId`, `provisionedAt`,
+ *     `provisionedRunnerName`, `provisionedFlavor`, `hookTokenHash`) — REMOVEd. Every launch
+ *     prerequisite in Provision is fenced on these being ABSENT, and `stampMicrovmId` only fills
+ *     absences, so a stale id left behind would both refuse the new launch and mis-attribute the
+ *     new VM. The caller MUST have verified none of these name a live VM first: clearing
+ *     `provisionedMicrovmId`/`hookTokenHash` while that VM is alive would orphan its brokered
+ *     self-terminate (ADR-021) until the lifetime cap.
+ *   - `runningAt` — REMOVEd; the billing start belongs to a launch this row no longer has.
+ *   - `reassignedTo`/`reassignedAt` — REMOVEd; the release is resolved by the requeue, and
+ *     leaving them would keep the row in `isAwaitingReassignment` (the Reaper would close the
+ *     fresh provision on the 45-minute clock). `reassignmentHistory` (audit) is untouched.
+ *   - `ttl` — REMOVEd; a previously-terminal row carries an age-out clock that must not delete
+ *     the row mid-provision.
+ *
+ * Guards: only from `queued` (a released or never-provisioned row) or `timed_out` (the Reaper
+ * closed it, e.g. orphaned when its VM died before taking the job). NEVER from `failed` —
+ * Provision writes `failed` for deterministic refusals (unroutable flavor, bad labels), and
+ * relaunching those would loop the same failure. `attributedFrom` must be absent (the job ran).
+ * `requeueCount`/`requeuedAt` bound retries and enforce the cooldown.
+ */
+export function buildRequeueUpdate(
+  input: RequeueRunInput,
+  now: Date = new Date(),
+): {
+  updateExpression: string;
+  condition: string;
+  names: Record<string, string>;
+  values: Record<string, unknown>;
+} {
+  const iso = now.toISOString();
+  const names: Record<string, string> = { '#s': 'status', '#ttl': 'ttl' };
+  const values: Record<string, unknown> = {
+    ':queued': 'queued' satisfies RunStatus,
+    ':timed_out': 'timed_out' satisfies RunStatus,
+    ':now': iso,
+    ':gpk': 'RUNSTATUS#queued',
+    ':reason': input.reason,
+    ':zero': 0,
+    ':one': 1,
+    ':max': input.maxRequeues ?? MAX_JOB_REQUEUES,
+    ':floor': input.cooldownFloor,
+  };
+  const setParts = [
+    '#s = :queued',
+    'updatedAt = :now',
+    'gsi1pk = :gpk',
+    'gsi1sk = :now',
+    'reason = :reason',
+    'requeuedAt = :now',
+    'requeueCount = if_not_exists(requeueCount, :zero) + :one',
+  ];
+  const removeParts = [
+    'microvmId',
+    'provisionedMicrovmId',
+    'provisionedAt',
+    'provisionedRunnerName',
+    'provisionedFlavor',
+    'hookTokenHash',
+    'runningAt',
+    'reassignedTo',
+    'reassignedAt',
+    '#ttl',
+  ];
+  const condition =
+    'attribute_exists(pk) AND #s IN (:queued, :timed_out)' +
+    ' AND attribute_not_exists(attributedFrom)' +
+    ' AND (attribute_not_exists(requeueCount) OR requeueCount < :max)' +
+    ' AND (attribute_not_exists(requeuedAt) OR requeuedAt < :floor)';
+  return {
+    updateExpression: `SET ${setParts.join(', ')} REMOVE ${removeParts.join(', ')}`,
+    condition,
+    names,
+    values,
+  };
+}
+
+/**
+ * Reset a stranded run row to a provisionable `queued` (ADR-063). Returns false when the guard
+ * refused — already re-provisioned, ran after all, over the requeue cap, or inside the cooldown —
+ * all of which are no-ops for the caller, not errors.
+ */
+export async function requeueRunForReprovision(input: RequeueRunInput): Promise<boolean> {
+  const { updateExpression, condition, names, values } = buildRequeueUpdate(input);
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK },
+        UpdateExpression: updateExpression,
+        ConditionExpression: condition,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isConditionalFailed(err)) return false;
+    throw err;
+  }
+}
+
 /**
  * List runs currently in a non-terminal status, for the Reaper's reconciliation sweep.
  * Uses GSI1 (status index) so it never scans the table.
