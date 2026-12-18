@@ -92,7 +92,9 @@ test('the deploy-target pin is declared inline and is not a secret reference', (
 });
 
 test('credentials come from the OIDC role, never long-lived keys', () => {
-  assert.match(text, /aws-actions\/configure-aws-credentials@v4/);
+  // SHA-pinned (supply-chain hardening): the ref must be a full commit SHA, not a
+  // movable tag — a hijacked `v4` tag on the credentials action is AWS credential theft.
+  assert.match(text, /aws-actions\/configure-aws-credentials@[0-9a-f]{40}\b/);
   assert.match(text, /role-to-assume:\s*arn:aws:iam::863638663908:role\/lca-dev-github-deploy/);
   assert.doesNotMatch(text, /aws-access-key-id/, 'no static access keys in CD');
   assert.doesNotMatch(text, /aws-secret-access-key/);
