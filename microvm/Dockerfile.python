@@ -20,8 +20,8 @@ ARG NODE_MAJOR=24
 # actions/python-versions release matching this runner OS + arch), which is what makes the
 # prebaked cache entry indistinguishable from one the action installed itself. Bump
 # deliberately; `latest` would make image rebuilds non-reproducible (ADR-039).
-ARG PYTHON_VERSION=3.12.13
-ARG PYTHON_RELEASE=3.12.13-27650778726
+ARG PYTHON_VERSION=3.15.3
+ARG PYTHON_RELEASE=3.15.3-48195386273
 ENV DEBIAN_FRONTEND=noninteractive \
     RUNNER_DIR=/opt/actions-runner \
     RUN_HOOK_PORT=8080 \
@@ -44,7 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       # aarch64) shells out to `cc`, and the shared apt line above ships none. Verified: a bare
       # ubuntu:22.04 plus that line has no gcc/cc/make/ld, so such a build fails with
       # "error: command 'gcc' failed: No such file or directory" — after the download, deep
-      # inside a job. The prebuilt CPython ships its own headers (include/python3.12/Python.h),
+      # inside a job. The prebuilt CPython ships its own headers (include/python3.15/Python.h),
       # so python3-dev is NOT needed on top of this.
       build-essential pkg-config \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \

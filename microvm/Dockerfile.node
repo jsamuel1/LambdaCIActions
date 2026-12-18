@@ -14,10 +14,10 @@
 FROM --platform=linux/arm64 ubuntu:22.04
 
 ARG RUNNER_VERSION=2.339.1
-ARG NODE_MAJOR=24
+ARG NODE_MAJOR=26
 # Pinned Node LTS for the tool-cache entry (must be full semver — tool-cache skips a version
 # dir that isn't valid semver). Keep the major in sync with NODE_MAJOR.
-ARG NODE_VERSION=24.18.0
+ARG NODE_VERSION=26.15.1
 # Package managers are pinned for the same reason the runtimes are (ADR-039): `pnpm@latest` /
 # `yarn@stable` / `npm@latest` resolve at BUILD time, so two builds of this same commit ship
 # different toolchains and a job that breaks on a new major cannot be reproduced from the
@@ -57,7 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # --- node flavor extras -----------------------------------------------------------------
 # Enable Corepack (ships with Node) and install PINNED pnpm + yarn so Node jobs get a ready,
 # reproducible toolchain. arm64 wheels/binaries are used throughout (no x86 assumptions).
-# NODE_MAJOR tracks the current Node LTS (24) so these versions install cleanly — do not pin to
+# NODE_MAJOR tracks the current Node LTS (26) so these versions install cleanly — do not pin to
 # an EOL major; modern pnpm/yarn/npm require a modern Node runtime.
 #
 # A workflow that declares `packageManager` in its package.json still wins: corepack honors
