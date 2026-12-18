@@ -25,14 +25,14 @@ jobs:
   verify:
     runs-on: [self-hosted, lambda-ci-node]   # dogfood: node flavor microVM
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Must match the node flavor's baked tool-cache pin (Dockerfile.node NODE_VERSION).
       # setup-node resolves `node-version` against ${RUNNER_TOOL_CACHE}/node/<semver>/arm64,
       # so asking for a major the image did not prebake is a silent cache MISS and a full
       # download on every job — i.e. this repo's own dogfood CI would not exercise ADR-039's
       # whole point. Pinned by test/image-content.test.mjs.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
@@ -66,7 +66,7 @@ jobs:
   docs-check:
     runs-on: [self-hosted, lambda-ci]   # dogfood: base flavor microVM
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ensure design docs exist
         run: |
           set -e
