@@ -69,11 +69,11 @@ function allActions(template) {
   return actions;
 }
 
-test('the flavor-validation λ exists, arm64 on Node 22', () => {
+test('the flavor-validation λ exists, arm64 on Node 24', () => {
   const { template } = controlStack();
   const fn = flavorvalFn(template);
   assert.deepEqual(fn.Architectures, ['arm64']);
-  assert.equal(fn.Runtime, 'nodejs22.x');
+  assert.equal(fn.Runtime, 'nodejs24.x');
 });
 
 test('ControlStack publishes the flavorval coordinates for MgmtStack', () => {

@@ -141,7 +141,7 @@ export class ControlStack extends Stack {
     });
     const ingest = new NodejsFunction(this, 'IngestFn', {
       functionName: `lca-${envName}-ingest`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64, // arm64 everywhere (ADR-010)
       entry: path.join(SRC, 'ingest', 'handler.ts'),
       handler: 'handler',
@@ -219,7 +219,7 @@ export class ControlStack extends Stack {
     });
     const hookBroker = new NodejsFunction(this, 'HookBrokerFn', {
       functionName: `lca-${envName}-hook-broker`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'hook', 'handler.ts'),
       handler: 'handler',
@@ -276,7 +276,7 @@ export class ControlStack extends Stack {
     });
     const provision = new NodejsFunction(this, 'ProvisionFn', {
       functionName: `lca-${envName}-provision`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'provision', 'handler.ts'),
       handler: 'handler',
@@ -371,7 +371,7 @@ export class ControlStack extends Stack {
     });
     const discovery = new NodejsFunction(this, 'DiscoveryFn', {
       functionName: `lca-${envName}-discovery`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'discover', 'handler.ts'),
       handler: 'handler',
@@ -413,7 +413,7 @@ export class ControlStack extends Stack {
     });
     const reaper = new NodejsFunction(this, 'ReaperFn', {
       functionName: `lca-${envName}-reaper`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'reaper', 'handler.ts'),
       handler: 'handler',
@@ -501,7 +501,7 @@ export class ControlStack extends Stack {
     });
     const rewrite = new NodejsFunction(this, 'RewriteFn', {
       functionName: `lca-${envName}-rewrite`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'rewrite', 'handler.ts'),
       handler: 'handler',
@@ -708,7 +708,7 @@ export class ControlStack extends Stack {
     });
     const appcfg = new NodejsFunction(this, 'AppConfigFn', {
       functionName: `lca-${envName}-appcfg`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'appcfg', 'handler.ts'),
       handler: 'handler',
@@ -811,7 +811,7 @@ export class ControlStack extends Stack {
     });
     const flavorval = new NodejsFunction(this, 'FlavorValFn', {
       functionName: `lca-${envName}-flavorval`,
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       entry: path.join(SRC, 'flavorval', 'handler.ts'),
       handler: 'handler',
