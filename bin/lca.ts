@@ -124,8 +124,8 @@ const controlStack = new ControlStack(app, `LCA-Control-${envName}`, {
   table: dataStack.table,
   config,
 });
-controlStack.addDependency(imageStack);
-controlStack.addDependency(dataStack);
+controlStack.addStackDependency(imageStack);
+controlStack.addStackDependency(dataStack);
 
 // Phase 4 (M4): management plane. The console API reads the shared table + run logs and
 // enqueues manual re-scans onto the control plane's discovery queue.
@@ -173,8 +173,8 @@ const mgmtStack = new MgmtStack(app, `LCA-Mgmt-${envName}`, {
   publicOrigin,
   config,
 });
-mgmtStack.addDependency(dataStack);
-mgmtStack.addDependency(controlStack);
+mgmtStack.addStackDependency(dataStack);
+mgmtStack.addStackDependency(controlStack);
 
 // Phase 4 (M4): the console's ACM certificate. CloudFront only accepts viewer certs from
 // us-east-1, so this stack is region-pinned regardless of LCA_DEPLOY_REGION (ADR-036).
@@ -209,8 +209,8 @@ const webStack = new WebStack(app, `LCA-Web-${envName}`, {
   domain: consoleDomain ?? undefined,
   certificate: certStack?.certificate,
 });
-webStack.addDependency(mgmtStack);
-if (certStack) webStack.addDependency(certStack);
+webStack.addStackDependency(mgmtStack);
+if (certStack) webStack.addStackDependency(certStack);
 
 // CI deploy identity (ADR-047). Its own stack ON PURPOSE: it holds the credential CD uses to
 // deploy the management plane, so it must be deployable from a workstation independently and
