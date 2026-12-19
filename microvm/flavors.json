@@ -70,7 +70,7 @@
       "memoryMb": 8192,
       "capabilities": ["docker"],
       "osCapabilities": ["ALL"],
-      "description": "base + Docker engine (rootful daemon started per-job, runner in docker group) for container:/services: jobs and docker build/run, arm64 images. Larger footprint (8 GB requested). Needs additionalOsCapabilities=ALL so dockerd can mount cgroup2 (ADR-020)."
+      "description": "base + Docker engine (rootful daemon started per-job, runner in docker group) for container:/services: jobs and docker build/run, arm64 images. Also carries the Playwright Chromium+WebKit host libraries (ADR-062) — repo labels that need the daemon AND browser E2E (e.g. pihole-agent) route here, and in-guest sudo cannot escalate to install them per job. Larger footprint (8 GB requested). Needs additionalOsCapabilities=ALL so dockerd can mount cgroup2 (ADR-020)."
     }
   ]
 }
