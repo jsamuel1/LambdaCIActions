@@ -26,7 +26,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # this line to CLI v2 (or another base image) re-opens both: re-measure the cold cost and
 # re-check those error strings before doing so.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq unzip tar gzip sudo \
+      ca-certificates curl git jq zip unzip tar gzip sudo \
       libicu70 lsb-release awscli \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \

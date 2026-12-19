@@ -27,7 +27,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # `awscli` is apt's aws-cli **v1** — the CLI ADR-028 measures the cold boot cost against.
 # See Dockerfile.base for why v1 is correct here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq unzip tar gzip sudo util-linux \
+      ca-certificates curl git jq zip unzip tar gzip sudo util-linux \
       libicu70 lsb-release awscli \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \

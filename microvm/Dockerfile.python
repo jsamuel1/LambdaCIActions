@@ -37,7 +37,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # `awscli` is apt's aws-cli **v1** — the CLI ADR-028 measures the cold boot cost against.
 # See Dockerfile.base for why v1 is correct here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq unzip tar gzip sudo \
+      ca-certificates curl git jq zip unzip tar gzip sudo \
       libicu70 lsb-release awscli \
       # A C toolchain, for the same reason the go/rust flavors carry one: any `pip install`
       # that has to build a source-only sdist (no arm64 manylinux wheel — still common on
