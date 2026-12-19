@@ -19,7 +19,7 @@
       "vcpu": 2,
       "memoryMb": 4096,
       "capabilities": ["node"],
-      "description": "base + Node.js LTS toolchain (node/npm/pnpm/yarn) preinstalled for arm64, prebaked into the runner tool cache so actions/setup-node resolves from cache."
+      "description": "base + Node.js LTS toolchain (node/npm/pnpm/yarn) preinstalled for arm64, prebaked into the runner tool cache so actions/setup-node resolves from cache. Also carries the Playwright Chromium+WebKit host libraries (ADR-062) — sudo cannot escalate in-guest, so browser E2E deps must be baked."
     },
     {
       "name": "python",

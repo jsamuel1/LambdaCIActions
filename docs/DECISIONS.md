@@ -4382,3 +4382,51 @@ rows themselves look ordinary, which is the point.
   needs cancel + re-run. The released row now says exactly that instead of blaming a quota wall.
 - **No mint evidence, no repair.** A pre-ADR-061 runner or expired row without exact persisted
   runner-name evidence is logged and ignored; format resemblance never authorizes cross-row writes.
+
+## ADR-062 — The node flavor bakes Playwright's browser host libraries (Chromium + WebKit)
+
+**Status**: Accepted (v1) · consequence of [ADR-020](#adr-020) (in-guest sudo can never
+escalate)
+
+**Context**: pihole-agent's `quality-frontend` job installs Playwright browsers per run
+(without `--with-deps` — there is no usable sudo on a microVM) and then failed all 44 E2E
+tests at `browserType.launch` with Playwright's "Host system is missing dependencies" box
+(run 50396986367). The browsers themselves download fine into the job; their *host* shared
+libraries (NSS, ATK, cups, DRM, gbm, X11/XCB, ALSA, and for WebKit the GTK4/libsoup/
+GStreamer stack) do not exist in the image and cannot be installed at job time:
+`playwright install-deps` shells out to `sudo apt-get`, and the guest boots with
+`NoNewPrivs: 1`, so sudo fails unconditionally (ADR-020 established this; the sudoers entry
+in the image is inert). On a GitHub-hosted runner `--with-deps` papers over this; on our
+sudo-less microVMs the image is the only place host libraries can come from.
+
+**Decision**: `Dockerfile.node` installs the union of playwright-core v1.64.0's
+`nativeDeps['ubuntu22.04']` **chromium + webkit** apt lists (the upstream arm64 list is a
+copy of the x64 one), plus three packages a real WebKit launch on this distro/arch reported
+missing but which the upstream list omits (`libflite1`, `libgraphene-1.0-0`, `libwebpmux3`),
+plus a minimal font pair (`fonts-liberation`, `fonts-unifont`) for headless text layout.
+Package names are jammy's (`libasound2`, not noble's `libasound2t64`). Verified on
+`ubuntu:22.04` linux/arm64: resolves and installs clean, ≈570 MB installed.
+
+**Why WebKit and not Chromium-only**: Playwright's mobile device descriptors
+(`devices['iPhone 14']`) carry `defaultBrowserType: 'webkit'` — a mobile-emulation project
+is a *real WebKit launch*, not Chromium with a different viewport. The failing run shows
+both the Chromium box and a WebKit missing-libraries dump, so a Chromium-only set would
+leave every iPhone-emulation project red.
+
+**Why not**:
+- _Firefox too_: nothing routes Firefox jobs here today; it adds ffmpeg + GTK3 for no
+  consumer. Add it when a job needs it.
+- _The base flavor_: every flavor pays the ≈570 MB in snapshot size and cold-boot surface;
+  browser E2E is a node-toolchain workload, and label routing (spec 03) can always send such
+  jobs to `node`.
+- _A dedicated `browsers` flavor_: a new flavor is catalog + build + reconcile surface, and
+  the node flavor is where these jobs already land. Split it out if the size ever hurts
+  plain node jobs (measure cold boot first — ADR-028 discipline).
+- _xvfb / full `install-deps` tool set_: headless launches need no X server; Playwright's
+  font set (CJK/emoji) can be added if a visual-regression consumer appears.
+
+**Consequences**: the node image grows by ≈570 MB installed — rebuild + republish
+(`npm run build:images -- --env <env> --region <region> --flavor node`, workstation-pinned
+per ADR-047/ADR-049) and re-check cold boot stays inside the ADR-028 budget. The package
+list is pinned to playwright-core v1.64.0's registry; a future Playwright major may extend
+it (same patch-day discipline as every other pin in the flavor Dockerfiles).
