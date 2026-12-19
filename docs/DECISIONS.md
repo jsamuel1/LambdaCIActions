@@ -3524,7 +3524,6 @@ Two supporting choices:
   guards** are what name the leak. That is the case layer 2 exists for, and it is why the guards
   scan every file under `src/` rather than the handlers that happened to exist when they were
   written.
-||||||| f7b4e60
 ## ADR-053 — A prebaked tool cache is unproven until a real job resolves it (M5 fix)
 **Status**: Accepted (v1) · amends [ADR-039](#adr-039) (prebaked tool caches) · completes
 [ADR-049](#adr-049) (the catalog's last three flavors)
