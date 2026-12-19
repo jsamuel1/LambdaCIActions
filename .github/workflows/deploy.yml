@@ -48,11 +48,11 @@ jobs:
       group: deploy-dev
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Must match the node flavor's baked tool-cache pin (Dockerfile.node NODE_VERSION),
       # same as ci.yml — asking for an unbaked major is a silent cache miss.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
@@ -68,7 +68,7 @@ jobs:
         run: npm run build:web
 
       - name: Assume deploy role (GitHub OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::863638663908:role/lca-dev-github-deploy
           aws-region: us-west-2
@@ -209,7 +209,7 @@ jobs:
 
       - name: Upload deploy summary
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cd-deploy-summary
           path: .agents/cd-artifacts/deploy-summary.txt
