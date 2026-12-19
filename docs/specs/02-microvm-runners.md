@@ -295,17 +295,20 @@ stale SQS redelivery are fenced once assignment evidence exists. Reassignment ch
 record both directions without erasing genuine assigned compute; audit-only history is separate
 from current `reassignedTo` release state.
 
-This is the only backwards run transition in the platform, and it is evidence-driven: the delivery
-proves the job never started here (GitHub still lists it queued, `runner_name: ""`), so `queued` is
-the true state. No new status is introduced. The **queue** is not repaired — ingest is webhook-only,
-so a released job that no later runner picks up needs a cancel + re-run; the row's `reason` says so.
+This and the reconciler's requeue (ADR-063) are the only backwards run transitions in the platform,
+and both are evidence-driven: here the delivery proves the job never started (GitHub still lists it
+queued, `runner_name: ""`), so `queued` is the true state. No new status is introduced. The
+**queue** is repaired separately: the Reaper's queue reconciler (ADR-063, § Reaping below)
+re-provisions a released job that no later runner picks up; only past its per-job cap does the
+row's `reason` fall back to asking for a manual cancel + re-run.
 
 ## Reaping & timeouts
 
 - **Per-runner cap**: `MAX_RUNNER_LIFETIME` (default well under 8h) enforced by the runner itself and by the Reaper.
-- **Reaper λ** (EventBridge schedule): lists live microVMs (no tags on the GA API — correlates by the run store's persisted `microvmId`, ADR-015); terminates any past cap; closes `Run` rows with no live microVM (`timed_out`/`orphaned`). Backstop only — the primary teardown is the hook's self-terminate (ADR-019). The same tick releases custom-flavor validation claims whose lease expired (a smoke run that wrote no verdict) back to `pending` with a durable restart marker, and (re)sends any owed validation run no claim has taken up yet — so a refused or dropped invoke is retried on a later tick. Capped at 3 consecutive automatic recoveries of runs that died, and 3 accepted sends that never started a run; past either cap the row stays `pending` with a reason asking for a re-validate (ADR-041).
+- **Reaper λ** (EventBridge schedule): lists live microVMs (no tags on the GA API — correlates by the run store's persisted `microvmId`, ADR-015; TERMINATED/TERMINATING entries the listing still shows are filtered out of the live set, ADR-063); terminates any past cap; closes `Run` rows with no live microVM (`timed_out`/`orphaned`). Backstop only — the primary teardown is the hook's self-terminate (ADR-019). The same tick releases custom-flavor validation claims whose lease expired (a smoke run that wrote no verdict) back to `pending` with a durable restart marker, and (re)sends any owed validation run no claim has taken up yet — so a refused or dropped invoke is retried on a later tick. Capped at 3 consecutive automatic recoveries of runs that died, and 3 accepted sends that never started a run; past either cap the row stays `pending` with a reason asking for a re-validate (ADR-041).
+- **Queue reconciler** (ADR-063): the same tick re-provisions **stranded queued jobs** — ingest is webhook-one-shot, so a job whose microVM died without taking it (or whose runner GitHub handed to another job, ADR-061) would otherwise stay queued at GitHub forever. Candidates are run rows in `queued`/`timed_out` (never `failed` — those are deterministic refusals) past `REQUEUE_GRACE_MS` (default 10 min) with none of their VMs live; each is confirmed still `queued` via `GET /actions/jobs/{job_id}` (App installation token), then reset by one guarded write (launch identity, `reassignedTo`, terminal `ttl` cleared; `requeuedAt`/`requeueCount` stamped) and re-enqueued onto the ordinary provisioning queue under Ingest's dedupe key. Capped at 5 replacements per sweep (`MAX_REQUEUES_PER_SWEEP`) and 3 per job ever; each emits `RequeuedJobs`. Past the per-job cap the 45-minute close below is final and cancel + re-run is the manual remedy.
 - **Stuck-queue signal**: `Run` in `provisioning` beyond threshold ⇒ UI health warning (likely a quota wall — see [05](05-infrastructure.md)).
-- **Released after a microVM reassignment** (ADR-054): current `reassignedTo` release state while `queued`/`provisioning` is waiting on GitHub, not capacity. Its 45m clock is anchored to immutable `reassignedAt`, not later metadata writes. Audit-only chain history cannot trigger this branch.
+- **Released after a microVM reassignment** (ADR-054): current `reassignedTo` release state while `queued`/`provisioning` is waiting on GitHub, not capacity. Normally recovered by the queue reconciler at ~10 min; the 45m close (anchored to immutable `reassignedAt`, not later metadata writes) remains the last backstop. Audit-only chain history cannot trigger this branch.
 
 ## Caching & pre-warming
 

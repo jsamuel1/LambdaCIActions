@@ -92,9 +92,11 @@ test/       unit tests (node --test)
 ## Status
 
 **M1–M5 implemented.** The hot path (webhook → Ingest → SQS → Provision → microVM →
-self-terminate), the Reaper + run store, flavors + workflow ingestion, the **operator
-console** (`MgmtStack` + `WebStack`: GitHub OAuth, repo/workflow management, run history,
-CloudWatch log viewer), and M5's drop-in layer:
+self-terminate), the Reaper + run store — including the **queue reconciler** that
+re-provisions jobs left queued at GitHub after their microVM died without taking them
+(ingest is webhook-one-shot, so nothing else would ever retry; ADR-063) — flavors +
+workflow ingestion, the **operator console** (`MgmtStack` + `WebStack`: GitHub OAuth,
+repo/workflow management, run history, CloudWatch log viewer), and M5's drop-in layer:
 
 - **`adopt` mode** — a repo's existing `ubuntu-latest` jobs run on microVMs with **no YAML
   edits**, routed by parsed step signals (ADR-030). Opt-in per repo, because it moves work to

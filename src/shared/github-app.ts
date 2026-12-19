@@ -1120,6 +1120,82 @@ export async function listRunJobs(params: {
     }));
 }
 
+/** The live state of ONE workflow job, as GitHub reports it (`GET /actions/jobs/{job_id}`). */
+export interface WorkflowJobStatus {
+  id: number;
+  runId?: number;
+  /** `queued` | `waiting` | `in_progress` | `completed`. */
+  status: string;
+  conclusion?: string | null;
+  /** Epoch ms of `created_at` — when THIS job (this attempt) entered the queue. */
+  createdAt: number;
+  /** The runner serving it, when assigned. */
+  runnerName?: string;
+  labels: string[];
+}
+
+/**
+ * Read one workflow job's current status (`actions:read`).
+ *
+ * This is the Reaper's queue-reconciler ground truth (ADR-063): before re-provisioning a job our
+ * run store believes is stranded, the sweep confirms with GitHub that the job is in fact still
+ * `queued` — a row can be stale in either direction (the job may have been taken by a later
+ * runner, cancelled, or re-run under a new job id). A per-job read rather than a repo-wide
+ * `runs?status=queued` listing because the candidate set is already known from the run store, and
+ * a queued job inside a partially-started run is invisible to the run-status filter (the run is
+ * `in_progress`) while this read sees it.
+ *
+ * 404 → `undefined`: the run was deleted or aged out, which is an answer ("nothing to recover"),
+ * not an error.
+ */
+export async function getWorkflowJob(params: {
+  appId: string;
+  pem: string;
+  installationId: number;
+  /** Abort the request(s) — see `githubJson`. */
+  signal?: AbortSignal;
+  owner: string;
+  repo: string;
+  jobId: number;
+}): Promise<WorkflowJobStatus | undefined> {
+  const token = await getInstallationToken(
+    params.appId,
+    params.pem,
+    params.installationId,
+    params.signal,
+  );
+  let body: {
+    id?: number;
+    run_id?: number;
+    status?: string;
+    conclusion?: string | null;
+    created_at?: string;
+    runner_name?: string | null;
+    labels?: string[];
+  };
+  try {
+    ({ body } = await githubJson<typeof body>(
+      `/repos/${params.owner}/${params.repo}/actions/jobs/${params.jobId}`,
+      { token, tokenType: 'token', signal: params.signal },
+    ));
+  } catch (err) {
+    if (githubErrorStatus(err) === 404) return undefined;
+    throw err;
+  }
+  if (typeof body.id !== 'number' || typeof body.status !== 'string') return undefined;
+  return {
+    id: body.id,
+    runId: typeof body.run_id === 'number' ? body.run_id : undefined,
+    status: body.status,
+    conclusion: body.conclusion ?? null,
+    createdAt: body.created_at ? new Date(body.created_at).getTime() : 0,
+    ...(typeof body.runner_name === 'string' && body.runner_name
+      ? { runnerName: body.runner_name }
+      : {}),
+    labels: (body.labels ?? []).filter((l): l is string => typeof l === 'string'),
+  };
+}
+
 /** A self-hosted runner registered against a repository. */
 export interface RepoRunner {
   id: number;

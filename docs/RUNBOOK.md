@@ -174,6 +174,18 @@ the LCA deployment's own pinned region here — not the workload's.
 or orphaned runs `timed_out`/`failed`. If a run sits `running` longer than a job plausibly
 takes, check `/aws/lambda/lca-<env>-reaper` — if the Reaper itself is failing, nothing reaps.
 
+**A job sits `queued` at GitHub with no runner coming.** Ingest is webhook-one-shot, so a VM
+that died without taking its job leaves the job queued forever — the Reaper's **queue
+reconciler** (ADR-063) recovers this automatically: ~10 minutes after the stranding (and once
+none of the row's VMs are live) it confirms the job is still queued at GitHub, resets the run
+row and re-enqueues the ordinary provisioning message, at most 5 jobs per sweep and 3 attempts
+per job. Each recovery emits `RequeuedJobs` and a `reconciler re-provisioned a stranded queued
+job` log line — a steady nonzero rate means VMs are dying without taking jobs (check the per-run
+microVM logs for why; a deprecated runner-agent version refusing sessions looked exactly like
+this). If a job exhausted its 3 attempts (its row says so), fix the underlying cause, then
+cancel + re-run the workflow to emit a fresh `workflow_job.queued`. Rows the Provision λ marked
+`failed` (deterministic refusals — bad labels, unroutable flavor) are never auto-requeued.
+
 **`kind=mint` failures / HTTP 422 on registration.** GitHub refused the runner labels. In
 adopt mode this is the known risk in ADR-030: the hosted label (`ubuntu-latest`) may be
 reserved. The run's `reason` names the fix. Immediate remedy: switch the repo back to `label`

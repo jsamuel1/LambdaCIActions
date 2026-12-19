@@ -107,6 +107,12 @@ export function reconcileRuns(
       // why it is sitting in `queued`: the release cleared `microvmId` (this job ran nothing) and
       // kept only `provisionedMicrovmId`, which names another job's live VM and is deliberately
       // not read here or by the handler's orphan terminate (ADR-061).
+      //
+      // Since ADR-063 this branch is a LAST backstop, not the recovery: the queue reconciler
+      // re-provisions a released row ~`requeueGraceMs` after the release, long before this
+      // 45-minute clock. A row that still reaches here is one the reconciler could not recover —
+      // requeue cap exhausted, GitHub unreachable, or the sweep capped out every tick — and a
+      // `timed_out` row stays requeue-eligible, so closing it does not end recovery either.
       if (ageMs > cfg.reassignedGraceMs) {
         out.push({
           run,
@@ -114,8 +120,9 @@ export function reconcileRuns(
           reason:
             `no runner took this job in ${Math.round(ageMs / 60_000)}m after its microVM was ` +
             `reassigned to run ${run.reassignedTo?.runId} job ${run.reassignedTo?.jobId}. ` +
-            'The job is still queued at GitHub and ingest is webhook-only, so it will not be ' +
-            're-provisioned: cancel and re-run it to emit a fresh workflow_job.queued.',
+            'The job is still queued at GitHub and ingest is webhook-only; the queue ' +
+            'reconciler (ADR-063) will keep trying to re-provision it up to its cap — past ' +
+            'that, cancel and re-run the job to emit a fresh workflow_job.queued.',
         });
       }
     } else if (run.status === 'provisioning' || run.status === 'queued') {

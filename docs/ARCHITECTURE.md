@@ -250,11 +250,15 @@ Discovery job pulls .github/workflows/*.yml per repo → parses → stores workf
 Web UI shows repos + discovered workflows + suggested flavor mapping
 ```
 
-### C. Reaping (safety net)
+### C. Reaping + queue reconciliation (safety net)
 
-EventBridge fires the Reaper λ on a schedule; it lists active microVMs, terminates any
-past `MAX_RUNNER_LIFETIME`, and closes stale run records so the UI never shows
-perpetually-"running" ghosts.
+EventBridge fires the Reaper λ on a schedule; it lists active microVMs (filtering out
+TERMINATED entries the listing still shows), terminates any past `MAX_RUNNER_LIFETIME`,
+and closes stale run records so the UI never shows perpetually-"running" ghosts. The same
+sweep runs the **queue reconciler** (ADR-063): ingest is webhook-one-shot, so a job whose
+microVM died without taking it would stay queued at GitHub forever — the reconciler
+confirms such a job is still queued (App installation token), resets its run row and
+re-enqueues the ordinary provisioning message, capped per sweep and per job.
 
 ## Data model
 
