@@ -51,6 +51,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# AWS Continuum supply-chain firewall (SSC pilot, ADR-064): preinstalled so jobs can
+# wrap package installs — `cscf npm ci`, `cscf pip install -r …`. Decisions use the
+# microVM exec role (continuum:CreatePackageDecision). Fail-open by default; flip to
+# fail-closed per workflow with CSCF_FAIL_CLOSED=1 once the audit signal is clean.
+RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
+
 # --- python flavor extras ---------------------------------------------------------------
 # Install the pinned CPython into the tool cache using the tarball's OWN setup.sh. That
 # script is what actions/python-versions ships for exactly this purpose: it lays out

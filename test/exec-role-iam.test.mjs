@@ -60,10 +60,14 @@ test('microVM exec role cannot terminate microVMs', () => {
   assert.deepEqual(term, [], `exec role must hold no microVM control actions, got ${term.join(', ')}`);
 });
 
-test('microVM exec role holds only broker invoke + its own log group', () => {
+test('microVM exec role holds only broker invoke + its own log group + cscf decisions', () => {
   const stmts = execRoleStatements(synth());
   const actions = stmts.flatMap(actionsOf).sort();
   assert.deepEqual(actions, [
+    // ADR-064: write-only supply-chain-firewall decision requests from `cscf` in the
+    // runner images. The ONLY allowed addition beyond ADR-021's minimal set — anything
+    // else appearing here must argue its own ADR.
+    'continuum:CreatePackageDecision',
     'lambda:InvokeFunction',
     'logs:CreateLogGroup',
     'logs:CreateLogStream',

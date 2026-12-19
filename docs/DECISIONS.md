@@ -4539,3 +4539,40 @@ entry aged out of the listing.
 - The stuck-queue rule (15 min → `failed`, "quota wall") rarely fires for lost messages anymore:
   the reconciler usually requeues at ~10 min, refreshing `updatedAt`. Genuine quota walls still
   reach it because a quota-refused launch leaves the row `provisioning` (not reconciler-eligible).
+## ADR-064 — Supply-chain firewall pilot: `cscf` preinstalled in runner images, fail-open (M6)
+**Status**: Accepted (v1) · amends [ADR-021](#adr-021) (microVM exec role scope)
+
+**Context**: Runner microVMs install packages (npm/pip/cargo/…) from public registries on
+behalf of untrusted workflow code. AWS Continuum for software supply chain (preview) offers a
+CLI wrapper (`cscf <package-manager command>`) that requests an allow/deny decision per
+downloaded package against the service-managed malicious-package baseline (plus any custom
+policy), recording evidence per decision. The estate security rollout
+(pi-hole-cdk `docs/continuum-design.md`) designates the LCA runner fleet as the SSC pilot.
+
+**Decision**: Preinstall the firewall CLI (`npm install -g
+@aws-continuum/continuum-supply-chain-firewall`) in every microVM flavor image, and grant the
+microVM exec role `continuum:CreatePackageDecision` (`*` — the data-plane API has no
+resource-level scoping). Workflows opt in by prefixing installs with `cscf`; nothing is
+wrapped automatically. Fail-open by default — after ~2 weeks of clean audit signal, workflows
+flip to fail-closed per job with `CSCF_FAIL_CLOSED=1`. The service-managed
+`aws-malicious-package-baseline` (ENFORCE on MALICIOUS) applies with no custom policy.
+
+**Alternatives rejected**:
+
+- _Wrap package managers transparently (shims/aliases in the image)._ Changes behavior of
+  every tenant job without consent, and a failed/slow decision path would break builds that
+  never asked for it. Opt-in keeps the pilot observable and reversible.
+- _A custom supply-chain policy now._ Quota is 1 per account/region and nothing needs
+  deny rules yet; the managed malicious baseline already enforces.
+- _Running cscf only on LCA's own CD workflow._ Loses the fleet-wide malicious-package
+  guard, which is the point of the pilot.
+
+**Consequences**:
+
+- Exec role gains one write-only action — a deliberate, documented exception to ADR-021's
+  "thinnest role": untrusted VM code can create package decisions (a record + verdict in our
+  account) but still reads nothing.
+- Image sizes grow by one global npm package; snapshot rebuild required (`build:images`).
+- SSC is preview, us-west-2 supported; decisions add latency per *downloaded* (uncached)
+  package and are skipped for cache hits, git deps, and local paths — coverage is best-effort
+  by design.

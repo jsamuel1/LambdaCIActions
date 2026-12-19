@@ -33,6 +33,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# AWS Continuum supply-chain firewall (SSC pilot, ADR-064): preinstalled so jobs can
+# wrap package installs — `cscf npm ci`, `cscf pip install -r …`. Decisions use the
+# microVM exec role (continuum:CreatePackageDecision). Fail-open by default; flip to
+# fail-closed per workflow with CSCF_FAIL_CLOSED=1 once the audit signal is clean.
+RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
+
 # --- docker flavor extras ---------------------------------------------------------------
 # Install the Docker engine from Docker's official arm64 apt repo. The daemon is started
 # per job by the run-hook (the snapshot has no init), and the `runner` user is added to the
