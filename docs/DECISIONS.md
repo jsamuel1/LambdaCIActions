@@ -4384,8 +4384,12 @@ rows themselves look ordinary, which is the point.
 
 ## ADR-062 — The node flavor bakes Playwright's browser host libraries (Chromium + WebKit)
 
-**Status**: Accepted (v1) · consequence of [ADR-020](#adr-020) (in-guest sudo can never
-escalate)
+**Status**: Accepted (v2 — v1 said "node flavor is where these jobs already land", but
+pihole-agent's repo label routes to the **docker** flavor (its jobs need the daemon), so the
+first rebuilt node image fixed nothing for the job that motivated this ADR; v2 bakes the
+identical layer into `Dockerfile.docker` as well. The two copies must stay in lockstep —
+the image-content contract test asserts both.) · consequence of [ADR-020](#adr-020)
+(in-guest sudo can never escalate)
 
 **Context**: pihole-agent's `quality-frontend` job installs Playwright browsers per run
 (without `--with-deps` — there is no usable sudo on a microVM) and then failed all 44 E2E

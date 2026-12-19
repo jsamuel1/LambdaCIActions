@@ -730,3 +730,27 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
     assert.ok(labels.has(label), `smoke workflow targets ${label}, absent from the flavor catalog`);
   }
 });
+
+test('the Playwright host-library layer is identical in the node and docker flavors (ADR-062 v2)', () => {
+  // pihole-agent's repo label routes to the docker flavor (its jobs need the daemon), while
+  // other browser E2E lands on node — both must carry the same Chromium+WebKit host set,
+  // because in-guest sudo can never install it per job (ADR-020). Extract the package list
+  // from each file's Playwright layer and compare as SETS so formatting can differ but
+  // membership cannot drift.
+  const layerPackages = (file) => {
+    const text = read(file);
+    const start = text.indexOf('Playwright browser host libraries (ADR-062)');
+    assert.ok(start !== -1, `${file}: missing the ADR-062 Playwright layer`);
+    const run = text.slice(start);
+    const m = run.match(/RUN apt-get update && apt-get install -y --no-install-recommends \\\n([\s\S]*?)\n\s*&& rm -rf \/var\/lib\/apt\/lists/);
+    assert.ok(m, `${file}: Playwright layer RUN not in canonical shape`);
+    return new Set(m[1].split(/[\s\\]+/).filter(Boolean));
+  };
+  const node = layerPackages('Dockerfile.node');
+  const docker = layerPackages('Dockerfile.docker');
+  for (const p of ['libnss3', 'libgtk-4-1', 'libgstreamer1.0-0', 'libgraphene-1.0-0']) {
+    assert.ok(node.has(p), `node layer missing ${p}`);
+  }
+  assert.deepEqual([...node].sort(), [...docker].sort(),
+    'node and docker Playwright layers have drifted apart');
+});
