@@ -27,7 +27,7 @@
     "node": ">=18"
   },
   "devDependencies": {
-    "@types/aws-lambda": "^8.10.165",
+    "@types/aws-lambda": "^8.10.166",
     "@types/node": "^26.6.12",
     "@types/react": "18.3.33",
     "@types/react-dom": "18.3.7",
