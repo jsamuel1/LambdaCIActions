@@ -111,7 +111,8 @@ jobs:
             *) echo "::error::go on PATH is not the prebaked entry — setup-go downloaded a toolchain"; exit 1 ;;
           esac
           go version | tee /tmp/go-version
-          grep -q 'go1\.27\.5' /tmp/go-version
+          # Whole line, fixed string: an unanchored match would also accept go1.27.50.
+          grep -Fxq 'go version go1.27.5 linux/arm64' /tmp/go-version
           # No baked GOROOT: the binary must derive its own.
           test "$(go env GOROOT)" = "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64"
 
