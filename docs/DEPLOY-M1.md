@@ -4,7 +4,7 @@ The phased deploy for ROADMAP **M1** (ADR-011). Bootstraps the control + compute
 a single test repo. `<env>` is `dev` unless noted; region `us-west-2` or `us-east-1`
 (default quota → ~256 concurrent @4 GB, no increase needed).
 
-Prereqs: Node ≥ 18, a GitHub account/org you can install an App on, and an **AWS CLI
+Prereqs: Node ≥ 24.15.0, a GitHub account/org you can install an App on, and an **AWS CLI
 that has the `lambda-microvms` service** (GA API `2025-09-09`, a separate namespace from
 `aws lambda`). That means **AWS CLI ≥ 2.35.17** — the Amazon Linux 2023 `awscli-2` dnf
 package (2.33.15) is too old and the image-build phase will fail. Check + install:
