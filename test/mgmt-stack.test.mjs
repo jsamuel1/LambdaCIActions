@@ -85,11 +85,11 @@ function allActions(template) {
   return actions;
 }
 
-test('mgmt λ is arm64 on the Node 24 runtime', () => {
+test('mgmt λ is arm64 on the Node 26 runtime', () => {
   const t = synth();
   t.hasResourceProperties('AWS::Lambda::Function', {
     Architectures: ['arm64'],
-    Runtime: 'nodejs24.x',
+    Runtime: 'nodejs26.x',
   });
 });
 
