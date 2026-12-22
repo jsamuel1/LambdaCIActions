@@ -34,7 +34,7 @@
     "aws-cdk": "^2.1151.0",
     "esbuild": "^0.28.2",
     "jsdom": "31.3.0",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "3.1194.0",
