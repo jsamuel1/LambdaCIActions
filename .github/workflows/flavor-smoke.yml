@@ -93,13 +93,13 @@ jobs:
       - name: Prove the baked cache entry exists before setup-go runs
         run: |
           set -eux
-          ls -d "${RUNNER_TOOL_CACHE}/go/1.25.12/arm64"
-          test -f "${RUNNER_TOOL_CACHE}/go/1.25.12/arm64.complete"
-          test -x "${RUNNER_TOOL_CACHE}/go/1.25.12/arm64/bin/go"
+          ls -d "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64"
+          test -f "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64.complete"
+          test -x "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64/bin/go"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25'
+          go-version: '1.27'
           cache: false
 
       - name: Assert setup-go hit the prebaked cache (no download)
@@ -107,13 +107,13 @@ jobs:
           set -eux
           which go
           case "$(which go)" in
-            "${RUNNER_TOOL_CACHE}/go/1.25.12/arm64/bin/go") ;;
+            "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64/bin/go") ;;
             *) echo "::error::go on PATH is not the prebaked entry — setup-go downloaded a toolchain"; exit 1 ;;
           esac
           go version | tee /tmp/go-version
-          grep -q 'go1\.25\.12' /tmp/go-version
+          grep -q 'go1\.27\.5' /tmp/go-version
           # No baked GOROOT: the binary must derive its own.
-          test "$(go env GOROOT)" = "${RUNNER_TOOL_CACHE}/go/1.25.12/arm64"
+          test "$(go env GOROOT)" = "${RUNNER_TOOL_CACHE}/go/1.27.5/arm64"
 
       - name: Build a real module (cgo linker present)
         run: |

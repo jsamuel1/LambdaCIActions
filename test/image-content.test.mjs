@@ -664,7 +664,7 @@ test('no flavor description names a tool-cache folder its Dockerfile does not ba
 
 test('the flavor smoke workflow asserts the versions its images actually bake', () => {
   // flavor-smoke.yml is the only thing that can observe a tool-cache HIT (ADR-053), and it does
-  // so against HARDCODED paths (`.../go/1.25.12/arm64`, `21.0.12-8`, `1\.97\.1`). Those are
+  // so against HARDCODED paths (`.../go/1.27.5/arm64`, `21.0.12-8`, `1\.97\.1`). Those are
   // copies of Dockerfile ARGs, so bumping a toolchain desynchronises them silently — and the
   // resulting smoke failure reads as a broken image rather than a stale workflow. ADR-053
   // decision 2 says a cache path is derived from one ARG and never repeated; YAML cannot
@@ -674,7 +674,7 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
     path.join(REPO_ROOT, '.github', 'workflows', 'flavor-smoke.yml'),
     'utf8',
   );
-  // The workflow greps with escaped dots (`go1\.25\.12`) — the same literal for our purposes.
+  // The workflow greps with escaped dots (`go1\.27\.5`) — the same literal for our purposes.
   // Comment lines are stripped first: this file documents the wrong-folder defect in prose and
   // uses `<ver>` placeholders, so a whole-file scan would grade the commentary rather than the
   // assertions — the same trap the executed-instructions test below pins for Dockerfiles.
@@ -710,6 +710,13 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
   assert.ok(
     plain.includes(`go${goVersion}`),
     `the go smoke job must assert \`go version\` reports go${goVersion}`,
+  );
+  // The requested line must be the baked one, or setup-go misses the cache and downloads.
+  const goLine = goVersion.split('.').slice(0, 2).join('.');
+  assert.equal(
+    plain.match(/go-version:\s*'([^']+)'/)?.[1],
+    goLine,
+    `the go smoke job must request Go ${goLine}, the line Dockerfile.go bakes`,
   );
 
   // rust: no tool cache is involved, so the pin is the rustc version the smoke job greps for.

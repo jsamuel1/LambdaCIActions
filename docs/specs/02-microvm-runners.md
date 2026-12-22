@@ -82,7 +82,7 @@ a name collision (ADR-040). Per-repo label mapping is stored in DynamoDB `Flavor
 The wall-clock win for a language flavor is not the runtime binary — it is skipping the
 `setup-*` download. Each tool-cache flavor installs its toolchain into the layout
 `@actions/tool-cache` `find()` expects, so `actions/setup-node@v4`, `actions/setup-python@v5`,
-`actions/setup-java@v4` and `actions/setup-go@v5` resolve from cache:
+`actions/setup-java@v4` and `actions/setup-go` resolve from cache:
 
 ```
 ${RUNNER_TOOL_CACHE}/<toolName>/<version>/<arch>/      # the toolchain
