@@ -33,7 +33,7 @@ will fail at the image-build step. Minimum versions:
 | **AWS CLI v2** | **≥ 2.35.17** | First versions shipping the `lambda-microvms` service model. `2.33.15` (and the Amazon Linux 2023 `awscli-2` dnf package as of 2026-07) do **not** have it. Verify with `aws lambda-microvms help`. |
 | **botocore** | **≥ 1.43.44** | Ships `botocore/data/lambda-microvms/2025-09-09/`. Verify: `python3 -c "import boto3; boto3.client('lambda-microvms', region_name='us-west-2').create_microvm_image"`. |
 | **boto3** | **≥ 1.43.44** | Pairs with the botocore floor above (any `@aws-sdk/client-lambda-microvms` for TS Lambdas must likewise post-date the GA model). |
-| Node.js | ≥ 18 | Bootstrap scripts use built-ins only. |
+| Node.js | ≥ 24.15.0 | Bootstrap scripts use built-ins only. |
 | CDK v2 | ≥ 2.113 | App is CDK v2 TypeScript. |
 
 These floors apply to the **deployer** — the host running `cdk deploy` / `npm run

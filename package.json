@@ -24,7 +24,7 @@
     "backfill:installs": "node scripts/backfill-installs.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=24.15.0"
   },
   "devDependencies": {
     "@types/aws-lambda": "^8.10.166",
