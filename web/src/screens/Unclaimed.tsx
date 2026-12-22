@@ -55,7 +55,7 @@ export function Unclaimed({
   installationId?: number;
   selectInstallation?: (id: number) => void;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const page = useApi(
     () => api.unclaimed({ repo: repoFilter, limit: PAGE }),
     [repoFilter],
@@ -317,7 +317,7 @@ function UnclaimedRow({
   navigate: (to: string) => void;
   selectedInstallationId?: number;
   selectInstallation?: (id: number) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   /**
    * Whether the allowlist has CHANGED since the refusal. Compared as case-insensitive sets,
    * because the parameter is an operator-edited comma list whose order, spacing and CASE carry no

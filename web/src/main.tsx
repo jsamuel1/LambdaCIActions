@@ -35,7 +35,7 @@ const NAV: { path: string; label: string }[] = [
  * to `/auth/login` — the OAuth round-trip is entirely server-side (ADR-022), so the SPA never
  * touches a GitHub token.
  */
-function App(): JSX.Element {
+function App(): React.JSX.Element {
   const { segments, navigate } = useHashRoute();
   const me = useApi(() => api.me(), []);
   const [installationId, setInstallation] = useInstallation();
@@ -162,7 +162,7 @@ function renderRoute(
      */
     selectInstallation: (id: number) => void;
   },
-): JSX.Element {
+): React.JSX.Element {
   const [head, a, b, c] = segments;
   switch (head) {
     case undefined:
@@ -205,7 +205,7 @@ function renderRoute(
   }
 }
 
-function Login(): JSX.Element {
+function Login(): React.JSX.Element {
   return (
     <div className="login">
       <div className="card">

@@ -756,7 +756,7 @@ GitHub-OAuth-only with a stateless signed session — **ADR-022**. Summary:
 
 ## Tech choices
 
-- **Frontend**: React 18 + TypeScript SPA, hash-routed, bundled by **esbuild**
+- **Frontend**: React 19 + TypeScript SPA, hash-routed, bundled by **esbuild**
   (`npm run build:web` → `web/dist`). esbuild is already a devDependency (NodejsFunction
   uses it), so the console added no new build tooling. **No component library** — the
   console is ~10 screens of tables and forms; a hand-rolled stylesheet keeps the bundle at

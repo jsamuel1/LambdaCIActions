@@ -142,7 +142,7 @@ function buildOption(report: Report): echarts.EChartsCoreOption {
  * unmounts this component instead. React then runs the cleanup and `dispose()` on the way out
  * and a fresh `init()` on the way back in.
  */
-export function ReportChart({ report }: { report: Report }): JSX.Element {
+export function ReportChart({ report }: { report: Report }): React.JSX.Element {
   const host = useRef<HTMLDivElement | null>(null);
   const chart = useRef<echarts.ECharts | undefined>(undefined);
 
@@ -168,7 +168,7 @@ export function ReportChart({ report }: { report: Report }): JSX.Element {
 }
 
 /** Tabular view of the same series — the `table` chart type, and the export's preview. */
-export function ReportTable({ report }: { report: Report }): JSX.Element {
+export function ReportTable({ report }: { report: Report }): React.JSX.Element {
   const secondary = report.points.some((p) => p.secondary !== undefined);
   return (
     <table>

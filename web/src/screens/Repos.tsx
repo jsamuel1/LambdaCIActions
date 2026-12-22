@@ -14,7 +14,7 @@ export function Repos({
 }: {
   installationId?: number;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const repos = useApi(
     () => (installationId ? api.repos(installationId) : Promise.resolve({ repos: [] })),
     [installationId],

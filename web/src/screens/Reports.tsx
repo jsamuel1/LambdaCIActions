@@ -109,7 +109,7 @@ function effectiveQuery(
   return { ...query, preset: presets[presets.length - 1], from: undefined, to: undefined };
 }
 
-export function Reports(): JSX.Element {
+export function Reports(): React.JSX.Element {
   const [query, setQuery] = useState<ReportQuery>(queryFromHash);
   const catalog = useApi(() => api.reportCatalog(), []);
 
@@ -171,7 +171,7 @@ function Assistant({
   catalog: ReportCatalog;
   query: ReportQuery;
   onSpec: (q: ReportQuery) => void;
-}): JSX.Element | null {
+}): React.JSX.Element | null {
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<{ message: string; reason?: string } | undefined>();
@@ -284,7 +284,7 @@ function Picker({
   catalog: ReportCatalog;
   query: ReportQuery;
   onChange: (q: ReportQuery) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const patch = (p: Partial<ReportQuery>): void => onChange({ ...query, ...p });
   return (
     <div className="card">
@@ -385,7 +385,7 @@ function windowLabel(spec: ReportSpec): string {
     : `${formatTime(spec.from)} → ${formatTime(spec.to)}`;
 }
 
-function ReportView({ report, query }: { report: Report; query: ReportQuery }): JSX.Element {
+function ReportView({ report, query }: { report: Report; query: ReportQuery }): React.JSX.Element {
   return (
     <div className="stack">
       <div className="card">

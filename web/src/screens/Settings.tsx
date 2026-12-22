@@ -16,7 +16,7 @@ import { Badge, ErrorBox, Loading, formatTime } from '../components.js';
  * Secrets: no field of this payload can carry a value, and the relink form is write-only
  * intake — form state lives in memory and is cleared on success (never localStorage).
  */
-export function Settings(): JSX.Element {
+export function Settings(): React.JSX.Element {
   // Poll: the webhook heartbeat is the evidence a "Test delivery" round-trip landed.
   const s = useApi(() => api.settings(), [], 15000);
   if (s.error) return <ErrorBox message={s.error} />;
@@ -37,7 +37,7 @@ export function Settings(): JSX.Element {
 
 // ---- GitHub App linkage ----------------------------------------------------
 
-function GithubAppCard({ data, reload }: { data: SettingsData; reload: () => void }): JSX.Element {
+function GithubAppCard({ data, reload }: { data: SettingsData; reload: () => void }): React.JSX.Element {
   const [open, setOpen] = useState(false);
   const app = data.app;
   // A stored app-id that disagrees with the App the PEM authenticates as means a half-finished
@@ -219,7 +219,7 @@ function RelinkForm({
 }: {
   onDone: () => void;
   reload: () => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const [creds, setCreds] = useState(EMPTY_CREDS);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<RelinkResult | undefined>();
@@ -446,7 +446,7 @@ function RelinkForm({
  * `controlPlaneLive === false` means the allowlist read failed, so nothing here is evidence of
  * anything: the reconciliation is withheld and named as unchecked rather than shown as broken.
  */
-function AllowlistReconciliation({ data }: { data: SettingsData }): JSX.Element | null {
+function AllowlistReconciliation({ data }: { data: SettingsData }): React.JSX.Element | null {
   if (data.controlPlaneLive === false) {
     return (
       <p className="muted gap-top">
@@ -483,7 +483,7 @@ function AllowlistReconciliation({ data }: { data: SettingsData }): JSX.Element 
  * `workflow_job` delivery, so the operator previews the impact (which jobs stop/start being
  * claimed) and only then commits.
  */
-function RunnerLabelsCard({ data, reload }: { data: SettingsData; reload: () => void }): JSX.Element {
+function RunnerLabelsCard({ data, reload }: { data: SettingsData; reload: () => void }): React.JSX.Element {
   const [draft, setDraft] = useState(data.runnerLabels.labels.join(', '));
   const [allowHosted, setAllowHosted] = useState(false);
   const [impact, setImpact] = useState<LabelImpact | undefined>();
@@ -613,7 +613,7 @@ function RunnerLabelsCard({ data, reload }: { data: SettingsData; reload: () => 
   );
 }
 
-function ImpactView({ impact }: { impact: LabelImpact }): JSX.Element {
+function ImpactView({ impact }: { impact: LabelImpact }): React.JSX.Element {
   return (
     <div className="subcard gap-top">
       <h4>Impact preview</h4>
@@ -677,7 +677,7 @@ function ImpactView({ impact }: { impact: LabelImpact }): JSX.Element {
 
 // ---- webhook health --------------------------------------------------------
 
-function WebhookCard({ data, reload }: { data: SettingsData; reload: () => void }): JSX.Element {
+function WebhookCard({ data, reload }: { data: SettingsData; reload: () => void }): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
@@ -820,7 +820,7 @@ function WebhookCard({ data, reload }: { data: SettingsData; reload: () => void 
 
 // ---- flavors / audit / diagnostics ----------------------------------------
 
-function FlavorsCard({ data }: { data: SettingsData }): JSX.Element {
+function FlavorsCard({ data }: { data: SettingsData }): React.JSX.Element {
   return (
     <div className="card">
       <h3 className="tight">Flavors &amp; images</h3>
@@ -856,7 +856,7 @@ function FlavorsCard({ data }: { data: SettingsData }): JSX.Element {
   );
 }
 
-function ChangesCard({ data }: { data: SettingsData }): JSX.Element {
+function ChangesCard({ data }: { data: SettingsData }): React.JSX.Element {
   if (!data.recentChanges.length) return <></>;
   return (
     <div className="card">
@@ -891,7 +891,7 @@ function ChangesCard({ data }: { data: SettingsData }): JSX.Element {
  * deploy still wants it, but it is not how the platform's health is expressed. Presence only;
  * the API has no way to return a value (spec 04 hard rule).
  */
-function DiagnosticsCard({ data }: { data: SettingsData }): JSX.Element {
+function DiagnosticsCard({ data }: { data: SettingsData }): React.JSX.Element {
   const [open, setOpen] = useState(false);
   const missing = data.diagnostics.secrets.filter((s) => !s.present);
   return (

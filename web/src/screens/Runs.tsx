@@ -47,7 +47,7 @@ export function Runs({
   repoFilter?: number;
   installations: { installationId: number; accountLogin: string }[];
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const [status, setStatus] = useState<RunStatus | ''>('');
   const runs = useApi(
     () => api.runs({ repo: repoFilter, status: status || undefined, limit: PAGE }),
@@ -282,7 +282,7 @@ function RunRows({
   open: boolean;
   onToggle: () => void;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const { durations } = group;
   return (
     <>
@@ -379,7 +379,7 @@ function RepoPicker({
   installations: { installationId: number; accountLogin: string }[];
   repoFilter?: number;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const ids = installations.map((i) => i.installationId).join(',');
   const repos = useApi(
     async () => {

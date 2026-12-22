@@ -19,7 +19,7 @@ import { ErrorBox, Loading, formatCost } from '../components.js';
  * label is absent from the live claim allowlist, in which case the capacity exists and no job can
  * ever select it. Both halves are shown, and the state names which one is missing.
  */
-function ReadinessBadge({ r }: { r?: FlavorReadiness }): JSX.Element {
+function ReadinessBadge({ r }: { r?: FlavorReadiness }): React.JSX.Element {
   if (!r) {
     return (
       <span className="badge queued" title="Could not read the live control plane.">
@@ -42,7 +42,7 @@ function ReadinessBadge({ r }: { r?: FlavorReadiness }): JSX.Element {
  * `pending` and `validating` are deliberately NOT rendered as warnings: neither is a defect, and
  * neither is routable. Only `invalid` is a verdict against the image, and only `valid` is proof.
  */
-function ValidationBadge({ state }: { state: FlavorValidationState }): JSX.Element {
+function ValidationBadge({ state }: { state: FlavorValidationState }): React.JSX.Element {
   switch (state) {
     case 'valid':
       return (
@@ -72,7 +72,7 @@ function ValidationBadge({ state }: { state: FlavorValidationState }): JSX.Eleme
 }
 
 /** ADR-038: only memory is requestable, so every rate is an estimate and vCPU is indicative. */
-function shapeCell(f: { vcpu: number; memoryMb: number }): JSX.Element {
+function shapeCell(f: { vcpu: number; memoryMb: number }): React.JSX.Element {
   return (
     <>
       {f.vcpu} vCPU&dagger; / {Math.round(f.memoryMb / 1024)} GB
@@ -144,7 +144,7 @@ function RegisterFlavorForm({
 }: {
   installationId: number;
   onRegistered: (installationId: number, smokeWorkflow?: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const [form, setForm] = useState<CustomFlavorInput>(EMPTY_FORM);
   const [preview, setPreview] = useState<{ key: string; result: FlavorPreview } | undefined>(
     undefined,
@@ -407,7 +407,7 @@ function RegisterFlavorForm({
 }
 
 /** The workflow the operator must commit before validation can dispatch anything. */
-function SmokeWorkflow({ yaml }: { yaml: string }): JSX.Element {
+function SmokeWorkflow({ yaml }: { yaml: string }): React.JSX.Element {
   return (
     <details className="card">
       <summary>Smoke workflow to commit to your smoke repository</summary>
@@ -442,7 +442,7 @@ function CustomFlavorActions({
   installationLabel: string;
   flavor: Flavor;
   onChanged: () => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const [imageArn, setImageArn] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -554,7 +554,7 @@ function CustomFlavorActions({
  * (or the custom read was `degraded`) the read polls on the visibility-aware `useApi` interval and
  * the badge + reason advance to the terminal verdict without a reload.
  */
-export function Flavors(): JSX.Element {
+export function Flavors(): React.JSX.Element {
   const installs = useApi(() => api.installations(), []);
   const [selected, setSelected] = useState<number | undefined>(undefined);
   const [reloadTick, setReloadTick] = useState(0);

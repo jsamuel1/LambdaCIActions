@@ -21,7 +21,7 @@ export function Dashboard({
 }: {
   installationId?: number;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const health = useApi(() => api.health(), [], 5000);
   const runs = useApi(() => api.runs({ limit: 15 }), [], 5000);
   const repos = useApi<{ repos: Repo[] }>(
@@ -149,7 +149,7 @@ function RunTable({
 }: {
   runs: { repoId: number; runId: number; jobId: number; repoFullName: string; status: 'queued' | 'provisioning' | 'running' | 'completed' | 'failed' | 'timed_out'; flavor?: string; durationSeconds: number; createdAt: string }[];
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   if (!runs.length) return <p className="muted">No runs yet.</p>;
   return (
     <table>

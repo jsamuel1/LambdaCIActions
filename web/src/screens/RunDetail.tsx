@@ -18,7 +18,7 @@ export function RunDetail({
   repoId: number;
   runId: number;
   jobId: number;
-}): JSX.Element {
+}): React.JSX.Element {
   const run = useApi(() => api.run(repoId, runId, jobId), [repoId, runId, jobId], 3000);
   const [pages, setPages] = useState<LogPage[]>([]);
   const [logErr, setLogErr] = useState<string | undefined>(undefined);

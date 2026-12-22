@@ -7,7 +7,7 @@ import { ErrorBox, Loading, formatTime } from '../components.js';
  * reachable from the nav for adding more. The App install URL is derived from the App slug,
  * which the operator gets from `npm run app:create` output (spec 01).
  */
-export function Setup(): JSX.Element {
+export function Setup(): React.JSX.Element {
   const installs = useApi(() => api.installations(), []);
   const settings = useApi(() => api.settings(), []);
 

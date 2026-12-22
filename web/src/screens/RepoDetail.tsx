@@ -14,7 +14,7 @@ import { CompatBadge, CompatRollupView, ErrorBox, Loading, formatTime } from '..
  * `unknown` renders as "unchecked", never as OK: a live read that failed is not evidence the route
  * works, and claiming it is would recreate exactly the misleading green this column exists to kill.
  */
-function PlatformBadge({ platform }: { platform?: RouteReadiness }): JSX.Element {
+function PlatformBadge({ platform }: { platform?: RouteReadiness }): React.JSX.Element {
   if (!platform || platform.state === 'unknown') {
     return (
       <span className="badge queued" title="Could not reconcile against the live control plane.">
@@ -45,7 +45,7 @@ export function RepoDetail({
   installationId?: number;
   repoId: number;
   navigate: (to: string) => void;
-}): JSX.Element {
+}): React.JSX.Element {
   const wf = useApi(
     () =>
       installationId

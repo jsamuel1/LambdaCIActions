@@ -1,20 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CompatLevel, CompatRollup, RunStatus } from './api.js';
 
-export function Badge({ kind, children }: { kind: string; children: ReactNode }): JSX.Element {
+export function Badge({ kind, children }: { kind: string; children: ReactNode }): React.JSX.Element {
   return <span className={`badge ${kind}`}>{children}</span>;
 }
 
-export function StatusBadge({ status }: { status: RunStatus }): JSX.Element {
+export function StatusBadge({ status }: { status: RunStatus }): React.JSX.Element {
   return <Badge kind={status}>{status}</Badge>;
 }
 
-export function CompatBadge({ level }: { level: CompatLevel }): JSX.Element {
+export function CompatBadge({ level }: { level: CompatLevel }): React.JSX.Element {
   return <Badge kind={level}>{level}</Badge>;
 }
 
 /** Compat rollup as coloured counts (Repos + Repo detail headline). */
-export function CompatRollupView({ roll }: { roll?: CompatRollup }): JSX.Element {
+export function CompatRollupView({ roll }: { roll?: CompatRollup }): React.JSX.Element {
   if (!roll) return <span className="muted">—</span>;
   const parts: [CompatLevel, number][] = [
     ['ok', roll.ok],
@@ -35,7 +35,7 @@ export function CompatRollupView({ roll }: { roll?: CompatRollup }): JSX.Element
   );
 }
 
-export function Stat({ label, value }: { label: string; value: ReactNode }): JSX.Element {
+export function Stat({ label, value }: { label: string; value: ReactNode }): React.JSX.Element {
   return (
     <div className="card stat">
       <div className="n">{value}</div>
@@ -44,11 +44,11 @@ export function Stat({ label, value }: { label: string; value: ReactNode }): JSX
   );
 }
 
-export function Loading({ what }: { what: string }): JSX.Element {
+export function Loading({ what }: { what: string }): React.JSX.Element {
   return <p className="muted">Loading {what}…</p>;
 }
 
-export function ErrorBox({ message }: { message: string }): JSX.Element {
+export function ErrorBox({ message }: { message: string }): React.JSX.Element {
   return (
     <div className="card">
       <p className="error">{message}</p>
@@ -73,7 +73,7 @@ export function ErrorBox({ message }: { message: string }): JSX.Element {
  * selectable either way. A *rejected* write (denied permission) is different: the press was
  * real, so it is reported in the same live region instead of being swallowed.
  */
-export function CopyId({ label, value }: { label: string; value: string }): JSX.Element {
+export function CopyId({ label, value }: { label: string; value: string }): React.JSX.Element {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
