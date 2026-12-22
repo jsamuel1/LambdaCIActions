@@ -774,7 +774,7 @@ GitHub-OAuth-only with a stateless signed session — **ADR-022**. Summary:
   Because the origin is then known at synth time, `PUBLIC_ORIGIN` is plain config and the
   ADR-024 two-pass deploy disappears. With no domain configured the raw `*.cloudfront.net`
   origin and the two-pass bootstrap still apply.
-- **API**: API Gateway (HTTP API) + one Lambda (TypeScript, arm64, Node 22), same toolchain
+- **API**: API Gateway (HTTP API) + one Lambda (TypeScript, arm64, Node 26), same toolchain
   as the orchestrator.
 - **State**: DynamoDB (shared single table) + GSI2 for per-repo run history (ADR-023).
 - **Auth**: GitHub OAuth + signed session cookie (ADR-022).
