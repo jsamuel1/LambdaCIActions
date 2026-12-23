@@ -6,7 +6,7 @@
 # HARD RULE (AGENTS.md): arm64 ONLY. Lambda microVMs are Graviton-only — the base image,
 # the runner agent tarball, and every binary below must be arm64. Do NOT switch to an
 # x86_64 base or the snapshot build will produce an unbootable image.
-FROM --platform=linux/arm64 ubuntu:22.04
+FROM --platform=linux/arm64 ubuntu:26.04
 
 ARG RUNNER_VERSION=2.339.1
 ARG NODE_MAJOR=24
@@ -17,17 +17,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # Common toolchain + the runner agent's runtime deps. Node is needed both for the
 # run-hook server and for the GitHub Actions runner's node-based actions.
 #
-# `awscli` here is Ubuntu 22.04's apt package: aws-cli **v1** (1.22.34 / botocore 1.23.34).
-# That is deliberate and sufficient — the guest only calls `lambda invoke` on the base
-# service. The `>= 2.35.17` floor in docs/specs/05-infrastructure.md is a DEPLOYER
-# requirement (it needs the `lambda-microvms` service model), not a guest one.
-# It is also the CLI whose COLD start ADR-028 sizes the boot broker budget against, and the
-# `warmed` detection in run-hook.mjs matches this botocore's connect-error wording. Changing
-# this line to CLI v2 (or another base image) re-opens both: re-measure the cold cost and
-# re-check those error strings before doing so.
+# `awscli` here is Ubuntu 26.04's (Resolute) apt package: aws-cli **v2** (2.31.35 at the time
+# of the 22.04 → 26.04 migration; the version floats with the archive). That is sufficient
+# only because the guest calls nothing but `lambda invoke` on the base service. The
+# `>= 2.35.17` floor in docs/specs/05-infrastructure.md is a DEPLOYER requirement (it needs
+# the `lambda-microvms` service model, which 2.31.35 lacks), not a guest one.
+# The `warmed` detection in run-hook.mjs matches this CLI's connect-error wording, which was
+# checked against 2.31.35. ADR-028's cold-start numbers were measured on the previous aws-cli
+# v1 guest and do NOT describe this one: v2's arm64 snapshot-resumed cost is unmeasured until
+# the images are rebuilt. Changing the CLI or the base image again re-opens both checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq zip unzip tar gzip sudo \
-      libicu70 lsb-release awscli \
+      libicu78 lsb-release awscli \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*

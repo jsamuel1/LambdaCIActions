@@ -12,7 +12,7 @@
 # HARD RULE (AGENTS.md): arm64 ONLY. Lambda microVMs are Graviton-only — the base image,
 # the runner agent tarball, Docker, and every binary below must be arm64. Do NOT switch to
 # an x86_64 base or the snapshot build will produce an unbootable image.
-FROM --platform=linux/arm64 ubuntu:22.04
+FROM --platform=linux/arm64 ubuntu:26.04
 
 ARG RUNNER_VERSION=2.339.1
 ARG NODE_MAJOR=24
@@ -24,11 +24,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # run-hook server and for the GitHub Actions runner's node-based actions.
 # `util-linux` provides setpriv, which run-hook.mjs uses to drop root → runner (sudo cannot
 # escalate in-guest: the microVM kernel sets no_new_privs).
-# `awscli` is apt's aws-cli **v1** — the CLI ADR-028 measures the cold boot cost against.
-# See Dockerfile.base for why v1 is correct here and what to re-check before changing it.
+# `awscli` is Ubuntu 26.04's apt package, aws-cli **v2**. See Dockerfile.base for why the
+# distro package is sufficient here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq zip unzip tar gzip sudo util-linux \
-      libicu70 lsb-release awscli \
+      libicu78 lsb-release awscli \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -49,33 +49,33 @@ RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
 # routes to THIS flavor: quality-frontend needs the docker daemon, so the node-only
 # bake left it broken).
 #
-# The list is the union of playwright-core's nativeDeps for `ubuntu22.04` chromium + webkit
-# (v1.64.0, packages/playwright-core/src/server/registry/nativeDeps.ts; the arm64 list is
-# defined upstream as a copy of the x64 one). WebKit is included deliberately: Playwright's
-# mobile device descriptors (e.g. devices['iPhone 14']) default to the webkit engine, so a
-# Chromium-only set still fails every iPhone-emulation project. Firefox is omitted — nothing
-# routes firefox jobs here and it would add ffmpeg/GTK3 on top. Three packages are additions
-# over the upstream list, each observed missing by a real webkit launch on this distro/arch
-# in that run: libflite1, libgraphene-1.0-0, libwebpmux3. Fonts are the minimal pair for
-# headless text layout (latin + fallback), not Playwright's full font set (no CJK/emoji).
+# The list is the union of playwright-core's nativeDeps for `ubuntu26.04-arm64` chromium +
+# webkit (v1.66.1, packages/playwright-core/src/server/registry/nativeDeps.ts; upstream
+# defines the arm64 lists as copies of the x64 ones). WebKit is included deliberately:
+# Playwright's mobile device descriptors (e.g. devices['iPhone 14']) default to the webkit
+# engine, so a Chromium-only set still fails every iPhone-emulation project. Firefox is
+# omitted — nothing routes firefox jobs here and it would add ffmpeg/GTK3 on top. ADR-062's
+# deliberate packages are kept: libflite1, libgraphene-1.0-0 and libwebpmux3 were observed
+# missing by a real webkit launch on the 22.04 image (upstream's 26.04 list now carries
+# libflite1 itself), and fonts-liberation + fonts-unifont are the minimal pair for headless
+# text layout (latin + fallback), not Playwright's full font set (no CJK/emoji).
 #
-# Package names are jammy's (e.g. libasound2, NOT noble's libasound2t64). Verified on
-# ubuntu:22.04 linux/arm64: resolves + installs clean, ≈570 MB on disk.
+# Package names are Resolute's (e.g. libasound2t64, libxml2-16), not jammy's. The set
+# resolves for linux/arm64 against the 26.04 archive (a dependency solve, ≈755 MB on top of
+# the node toolchain layer); a browser launch on the rebuilt arm64 image is still to be verified.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      fonts-liberation fonts-unifont \
-      gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base \
-      gstreamer1.0-plugins-good \
-      libasound2 libatk-bridge2.0-0 libatk1.0-0 libatomic1 libatspi2.0-0 libavif13 \
-      libcairo2 libcups2 libdbus-1-3 libdrm2 libegl1 libenchant-2-2 libepoxy0 libevdev2 \
-      libevent-2.1-7 libffi7 libflite1 libfontconfig1 libfreetype6 libgbm1 \
-      libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0 libglx0 libgraphene-1.0-0 \
-      libgstreamer-gl1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libgtk-4-1 \
-      libgudev-1.0-0 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libjpeg-turbo8 liblcms2-2 \
-      libmanette-0.2-0 libnotify4 libnspr4 libnss3 libopengl0 libopenjp2-7 libopus0 \
-      libpango-1.0-0 libpng16-16 libproxy1v5 libsecret-1-0 libsoup-3.0-0 \
-      libwayland-client0 libwayland-egl1 libwayland-server0 libwebpdemux2 libwebpmux3 \
-      libwoff1 libx11-6 libx264-163 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
-      libxkbcommon0 libxml2 libxrandr2 libxslt1.1 \
+      fonts-liberation fonts-unifont gstreamer1.0-libav gstreamer1.0-plugins-bad \
+      gstreamer1.0-plugins-base gstreamer1.0-plugins-good libasound2t64 libatk-bridge2.0-0t64 \
+      libatk1.0-0t64 libatomic1 libatspi2.0-0t64 libavif16 libcairo-gobject2 libcairo2 \
+      libcups2t64 libdbus-1-3 libdrm2 libenchant-2-2 libepoxy0 libevent-2.1-7t64 libflite1 \
+      libfontconfig1 libfreetype6 libgbm1 libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0t64 \
+      libgraphene-1.0-0 libgstreamer-gl1.0-0 libgstreamer-plugins-bad1.0-0 \
+      libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libgtk-4-1 libharfbuzz-icu0 \
+      libharfbuzz0b libhyphen0 libicu78 libjpeg-turbo8 liblcms2-2 libmanette-0.2-0 libnspr4 \
+      libnss3 libopus0 libpango-1.0-0 libpangocairo-1.0-0 libpng16-16t64 libsecret-1-0 \
+      libvpx12 libwayland-client0 libwayland-egl1 libwayland-server0 libwebp7 libwebpdemux2 \
+      libwebpmux3 libwoff1 libx11-6 libx264-165 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxkbcommon0 libxml2-16 libxrandr2 libxslt1.1 \
     && rm -rf /var/lib/apt/lists/*
 # ----------------------------------------------------------------------------------------
 

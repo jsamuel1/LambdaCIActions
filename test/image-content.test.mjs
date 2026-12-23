@@ -149,40 +149,82 @@ test('every flavor Dockerfile is arm64-only (AGENTS.md hard rule)', () => {
   }
 });
 
-// ADR-028 sizes the boot broker budget against the COLD start of the CLI the GUEST runs, and
-// its pre-warm decides `warmed` by matching that CLI's botocore connect-error wording. Both are
-// empirical facts about a specific binary: apt's `awscli` on Ubuntu 22.04, i.e. aws-cli v1
-// (1.22.34 / botocore 1.23.34) — NOT the deploy host's v2. The >=2.35.17 floor in spec 05 is a
-// deployer requirement (it needs the `lambda-microvms` service model); the guest only calls
-// plain `lambda invoke`, which v1 has.
+test('every catalog flavor is built from ubuntu:26.04 on linux/arm64', () => {
+  // The base OS decides which apt package names exist and which CPython artifact matches, so a
+  // single flavor left behind (or a second FROM) is a build failure or an ABI mismatch.
+  const catalog = JSON.parse(read('flavors.json'));
+  for (const flavor of catalog.flavors) {
+    assert.deepEqual(
+      instructions(flavor.dockerfile).match(/^FROM .*$/gm),
+      ['FROM --platform=linux/arm64 ubuntu:26.04'],
+      `${flavor.dockerfile} must have exactly one FROM, the shared base`,
+    );
+  }
+});
+
+test('no flavor installs a previous-layer package name absent from Ubuntu 26.04', () => {
+  // Every name here is absent from Resolute's arm64 index (renamed for the 64-bit time_t
+  // transition or an soname bump), so one survivor fails the image build.
+  const jammyOnly = [
+    'libicu70', 'libasound2', 'libatk-bridge2.0-0', 'libatk1.0-0', 'libatspi2.0-0', 'libavif13',
+    'libcups2', 'libevent-2.1-7', 'libffi7', 'libglib2.0-0', 'libpng16-16', 'libx264-163',
+    'libxml2',
+  ];
+  const catalog = JSON.parse(read('flavors.json'));
+  for (const flavor of catalog.flavors) {
+    // Whole tokens, not substrings: `libasound2` is a prefix of the valid `libasound2t64`.
+    const tokens = new Set(instructions(flavor.dockerfile).split(/[\s\\]+/));
+    assert.deepEqual(
+      jammyOnly.filter((name) => tokens.has(name)),
+      [],
+      `${flavor.dockerfile} installs a 22.04-only package`,
+    );
+  }
+});
+
+test('the python flavor downloads the CPython built for its own base OS', () => {
+  // actions/python-versions publishes one artifact per OS release; another release's build links
+  // against that release's shared libraries.
+  const df = instructions('Dockerfile.python');
+  const os = df.match(/^FROM --platform=linux\/arm64 ubuntu:(\S+)$/m)?.[1];
+  assert.equal(os, '26.04');
+  assert.deepEqual(
+    [...df.matchAll(/python-\$\{PYTHON_VERSION\}-(linux-[\d.]+-\w+)\.tar\.gz/g)].map((m) => m[1]),
+    [`linux-${os}-arm64`],
+  );
+});
+
+// The guest CLI is Ubuntu 26.04's apt `awscli`, i.e. aws-cli v2 (2.31.35) — NOT the deploy
+// host's. The >=2.35.17 floor in spec 05 is a deployer requirement (it needs the
+// `lambda-microvms` service model); the guest only calls plain `lambda invoke`.
 //
-// So pin the provenance: swapping the guest to CLI v2, or to a base image whose apt `awscli` is
-// a different major, silently invalidates the measured 6 s-vs-15 s budget AND the `warmed`
-// regex. Neither failure is visible at build time — a mismatched regex just reports
-// `warmed:false` forever, and an unmeasured cold cost is exactly how the original zero-margin
-// budget shipped. Fail here instead, so the change comes with a re-measurement.
-test('flavors install the apt awscli that ADR-028 measured, not a swapped-in CLI v2', () => {
+// Pin the provenance, because two things depend on which binary this is: run-hook.mjs decides
+// `warmed` by matching its connect-error wording (captured from 2.31.35 in run-hook.test.mjs),
+// and ADR-028's boot budget depends on its cold start. Neither failure is visible at build time
+// — a mismatched regex just reports `warmed:false` forever, and an unmeasured cold cost is
+// exactly how the original zero-margin budget shipped. Swapping in another distribution of the
+// CLI must fail here, so the change comes with a re-check of both.
+test('flavors install the apt awscli of the base image, not another CLI distribution', () => {
   const catalog = JSON.parse(read('flavors.json'));
   for (const flavor of catalog.flavors) {
     const df = instructions(flavor.dockerfile);
     assert.match(
       df,
-      /^\s+libicu70 lsb-release awscli \\$/m,
-      `${flavor.dockerfile} must install the apt awscli package (ADR-028 measured aws-cli v1)`,
+      /^\s+libicu78 lsb-release awscli \\$/m,
+      `${flavor.dockerfile} must install libicu78 and the apt awscli package`,
     );
-    // A v2 install is the specific swap that would invalidate the budget + the warmed regex.
     assert.doesNotMatch(
       df,
-      /awscli-exe-linux|awscliv2|aws\/install/,
-      `${flavor.dockerfile} installs AWS CLI v2 — re-measure the ADR-028 cold cost and the ` +
-        'prewarm warmed regex before allowing this',
+      /awscli\.amazonaws\.com|awscli-exe-linux|awscliv2|aws\/install|snap install|pip3? install[^\n]*awscli/,
+      `${flavor.dockerfile} installs a non-apt AWS CLI — re-check the prewarm \`warmed\` regex ` +
+        'and the ADR-028 cold cost before allowing this',
     );
     // ...and the reason must travel with the line, or the next reader deletes it as noise.
     // Deliberately against the RAW file: this one asserts the presence of a COMMENT.
     assert.match(
       read(flavor.dockerfile),
-      /aws-cli \*\*v1\*\*/,
-      `${flavor.dockerfile} must state why apt awscli (v1) is deliberate — see ADR-028`,
+      /aws-cli \*\*v2\*\*/,
+      `${flavor.dockerfile} must state which CLI apt awscli is — see ADR-028`,
     );
   }
 });
@@ -567,7 +609,7 @@ test('flavors whose jobs compile native code ship a C toolchain', () => {
   // `pip install` of a source-only sdist (arm64 manylinux wheels are still commonly absent),
   // any `npm ci` that falls through to node-gyp (same story for arm64 prebuilds — node-gyp
   // needs g++/make/ld), any `go build` touching cgo, and every `cargo` link step shell out to
-  // a compiler. Verified in a container that a bare ubuntu:22.04 plus the shared apt line has
+  // a compiler. Verified in a container that a bare ubuntu:26.04 plus the shared apt line has
   // NO gcc/cc/g++/make/ld, so without this the failure lands mid-job ("command 'gcc' failed:
   // No such file or directory" / "gyp ERR! ... not found: make") after the download cost is
   // already paid, in someone else's build.
@@ -745,7 +787,7 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
   }
 });
 
-test('the Playwright host-library layer is identical in the node and docker flavors (ADR-062 v2)', () => {
+test('the Playwright host-library layer is identical in the node and docker flavors (ADR-062 v3)', () => {
   // pihole-agent's repo label routes to the docker flavor (its jobs need the daemon), while
   // other browser E2E lands on node — both must carry the same Chromium+WebKit host set,
   // because in-guest sudo can never install it per job (ADR-020). Extract the package list
@@ -762,8 +804,18 @@ test('the Playwright host-library layer is identical in the node and docker flav
   };
   const node = layerPackages('Dockerfile.node');
   const docker = layerPackages('Dockerfile.docker');
-  for (const p of ['libnss3', 'libgtk-4-1', 'libgstreamer1.0-0', 'libgraphene-1.0-0']) {
-    assert.ok(node.has(p), `node layer missing ${p}`);
+  const required = [
+    // Engine stack, carried over from the previous layer.
+    'libnss3', 'libgtk-4-1', 'libgstreamer1.0-0',
+    // Updated names in playwright-core v1.66.1's `ubuntu26.04-arm64` lists.
+    'libasound2t64', 'libicu78', 'libvpx12', 'libxml2-16', 'libx264-165',
+    // ADR-062's deliberate packages, kept whether or not upstream lists them.
+    'fonts-liberation', 'fonts-unifont', 'libflite1', 'libgraphene-1.0-0', 'libwebpmux3',
+  ];
+  for (const p of required) assert.ok(node.has(p), `node layer missing ${p}`);
+  // Deliberately out of scope (ADR-062): Firefox's extra libraries and an X server.
+  for (const p of ['libgtk-3-0t64', 'libavcodec62', 'xvfb']) {
+    assert.ok(!node.has(p), `node layer gained ${p} — see ADR-062 before widening the set`);
   }
   assert.deepEqual([...node].sort(), [...docker].sort(),
     'node and docker Playwright layers have drifted apart');

@@ -11,7 +11,7 @@
 # HARD RULE (AGENTS.md): arm64 ONLY. Lambda microVMs are Graviton-only — the base image,
 # the runner agent tarball, and every binary below must be arm64. Do NOT switch to an
 # x86_64 base or the snapshot build will produce an unbootable image.
-FROM --platform=linux/arm64 ubuntu:22.04
+FROM --platform=linux/arm64 ubuntu:26.04
 
 ARG RUNNER_VERSION=2.339.1
 ARG NODE_MAJOR=24
@@ -30,11 +30,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Common toolchain + the runner agent's runtime deps. Node is needed both for the
 # run-hook server and for the GitHub Actions runner's node-based actions.
-# `awscli` is apt's aws-cli **v1** — the CLI ADR-028 measures the cold boot cost against.
-# See Dockerfile.base for why v1 is correct here and what to re-check before changing it.
+# `awscli` is Ubuntu 26.04's apt package, aws-cli **v2**. See Dockerfile.base for why the
+# distro package is sufficient here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq zip unzip tar gzip sudo \
-      libicu70 lsb-release awscli \
+      libicu78 lsb-release awscli \
       # cgo needs a C toolchain; a Go job that imports anything cgo-backed fails without it.
       build-essential \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \

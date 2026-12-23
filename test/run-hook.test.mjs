@@ -328,12 +328,12 @@ test('the ready hook pre-warms the AWS CLI without credentials or egress', () =>
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:/, `prewarm endpoint ${endpoint} is not loopback`);
   // A region must be passed EXPLICITLY. Without one the CLI aborts with `NoRegion` during
   // parameter validation — before endpoint resolution and HTTP-stack construction, which is
-  // the expensive half of the cold path the warmup exists to pay. Verified against the CLI the
-  // GUEST actually runs — Ubuntu 22.04's apt `awscli`, i.e. aws-cli **v1** 1.22.34 /
-  // botocore 1.23.34, NOT the deploy host's v2 (the ≥2.35.17 floor in spec 05 is a deployer
-  // requirement for the `lambda-microvms` model; the guest only needs plain `lambda invoke`).
-  // With a region: reaches `Could not connect to the endpoint URL`, 6.36 s cold vs 2.50 s
-  // repeated. Without: exits at `You must specify a region` having done none of that work.
+  // the expensive half of the cold path the warmup exists to pay. Verified against the CLI
+  // version the GUEST runs — Ubuntu 26.04's apt `awscli`, i.e. aws-cli **v2** 2.31.35, NOT the
+  // deploy host's (the ≥2.35.17 floor in spec 05 is a deployer requirement for the
+  // `lambda-microvms` model; the guest only needs plain `lambda invoke`). With a region: exits
+  // 255 at `Could not connect to the endpoint URL`. Without: exits 253 at `You must specify a
+  // region` having done none of that work.
   assert.match(fn, /'--region', PREWARM_REGION/, 'the warmup must pass a region or it exits early');
   assert.match(
     src,
@@ -341,6 +341,20 @@ test('the ready hook pre-warms the AWS CLI without credentials or egress', () =>
     'PREWARM_REGION must fall back to a literal — the build guest sets no AWS_REGION',
   );
 });
+
+// stderr of the prewarm command, captured verbatim from Ubuntu 26.04's apt aws-cli 2.31.35 (the
+// version the guest images install) in a container: a closed loopback port, a loopback SYN
+// DROPped by iptables, and no region configured. Real CLI output rather than paraphrase,
+// because `warmed` is decided by matching this wording — a CLI upgrade that rewords it must be
+// re-captured here.
+const CLI_V2_URL = 'http://127.0.0.1:1/2015-03-31/functions/lca-prewarm/invocations';
+const CLI_V2_REFUSED = { status: 255, stderr: `\nCould not connect to the endpoint URL: "${CLI_V2_URL}"\n` };
+const CLI_V2_DROPPED_SYN = { status: 255, stderr: `\nConnect timeout on endpoint URL: "${CLI_V2_URL}"\n` };
+const CLI_V2_NO_REGION = {
+  status: 253,
+  stderr:
+    '\nYou must specify a region. You can also configure your region by running "aws configure".\n',
+};
 
 // The warmup runs on a real spawn in the guest; here, inject a fake so the invariants are
 // checked without a CLI: it spawns `aws`, reports the measured duration, and is idempotent
@@ -350,7 +364,7 @@ test('prewarmAwsCli spawns the CLI once and reports its duration', () => {
   const fake = (cmd, args) => {
     calls.push({ cmd, args });
     // The EXPECTED outcome: non-zero, having reached the connect attempt against loopback.
-    return { status: 255, error: undefined, stderr: 'Could not connect to the endpoint URL: "http://127.0.0.1:1/"' };
+    return { ...CLI_V2_REFUSED, error: undefined };
   };
   const first = prewarmAwsCli(fake);
   assert.equal(calls.length, 1);
@@ -372,11 +386,7 @@ test('prewarmAwsCli spawns the CLI once and reports its duration', () => {
 // to show it. Checked through the module's own entry point rather than a re-implementation.
 test('prewarmAwsCli reports warmed=false when the CLI exits before the connect attempt', async () => {
   const mod = await import(`../microvm/bootstrap/run-hook.mjs?early-exit-${Date.now()}`);
-  const early = mod.prewarmAwsCli(() => ({
-    status: 253,
-    error: undefined,
-    stderr: 'aws: [ERROR]: An error occurred (NoRegion): You must specify a region.',
-  }));
+  const early = mod.prewarmAwsCli(() => ({ ...CLI_V2_NO_REGION, error: undefined }));
   assert.equal(early.ran, true, 'the process did start');
   assert.equal(early.warmed, false, 'an early exit warms only the cheap half — not a success');
 });
@@ -389,11 +399,7 @@ test('prewarmAwsCli reports warmed=false when the CLI exits before the connect a
 // the next reader chasing a regression that isn't there.
 test('prewarmAwsCli counts a dropped-SYN connect timeout as warmed', async () => {
   const mod = await import(`../microvm/bootstrap/run-hook.mjs?connect-timeout-${Date.now()}`);
-  const warm = mod.prewarmAwsCli(() => ({
-    status: 255,
-    error: undefined,
-    stderr: 'Connect timeout on endpoint URL: "http://127.0.0.1:1/"',
-  }));
+  const warm = mod.prewarmAwsCli(() => ({ ...CLI_V2_DROPPED_SYN, error: undefined }));
   assert.equal(warm.warmed, true, 'a connect TIMEOUT is still past the expensive cold path');
 });
 

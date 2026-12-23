@@ -12,7 +12,7 @@
 # HARD RULE (AGENTS.md): arm64 ONLY. Lambda microVMs are Graviton-only — the base image,
 # the runner agent tarball, and every binary below must be arm64. Do NOT switch to an
 # x86_64 base or the snapshot build will produce an unbootable image.
-FROM --platform=linux/arm64 ubuntu:22.04
+FROM --platform=linux/arm64 ubuntu:26.04
 
 ARG RUNNER_VERSION=2.339.1
 ARG NODE_MAJOR=24
@@ -34,15 +34,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Common toolchain + the runner agent's runtime deps. Node is needed both for the
 # run-hook server and for the GitHub Actions runner's node-based actions.
-# `awscli` is apt's aws-cli **v1** — the CLI ADR-028 measures the cold boot cost against.
-# See Dockerfile.base for why v1 is correct here and what to re-check before changing it.
+# `awscli` is Ubuntu 26.04's apt package, aws-cli **v2**. See Dockerfile.base for why the
+# distro package is sufficient here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq zip unzip tar gzip sudo \
-      libicu70 lsb-release awscli \
+      libicu78 lsb-release awscli \
       # A C toolchain, for the same reason the go/rust flavors carry one: any `pip install`
       # that has to build a source-only sdist (no arm64 manylinux wheel — still common on
       # aarch64) shells out to `cc`, and the shared apt line above ships none. Verified: a bare
-      # ubuntu:22.04 plus that line has no gcc/cc/make/ld, so such a build fails with
+      # ubuntu:26.04 plus that line has no gcc/cc/make/ld, so such a build fails with
       # "error: command 'gcc' failed: No such file or directory" — after the download, deep
       # inside a job. The prebuilt CPython ships its own headers (include/python3.12/Python.h),
       # so python3-dev is NOT needed on top of this.
@@ -66,7 +66,7 @@ RUN npm install -g @aws-continuum/continuum-supply-chain-firewall
 # tool-cache `find()` return empty and every job silently re-downloads).
 RUN mkdir -p ${RUNNER_TOOL_CACHE} /tmp/py \
     && curl -fsSL -o /tmp/python.tar.gz \
-       "https://github.com/actions/python-versions/releases/download/${PYTHON_RELEASE}/python-${PYTHON_VERSION}-linux-22.04-arm64.tar.gz" \
+       "https://github.com/actions/python-versions/releases/download/${PYTHON_RELEASE}/python-${PYTHON_VERSION}-linux-26.04-arm64.tar.gz" \
     && tar -xzf /tmp/python.tar.gz -C /tmp/py \
     && cd /tmp/py && bash ./setup.sh \
     && rm -rf /tmp/py /tmp/python.tar.gz \
@@ -82,13 +82,11 @@ RUN mkdir -p ${RUNNER_TOOL_CACHE} /tmp/py \
 ENV PATH=${RUNNER_TOOL_CACHE}/Python/${PYTHON_VERSION}/arm64/bin:$PATH
 #
 # KNOWN GAP (deliberate): this prebuilt CPython's extension modules link against shared libs
-# from the image it was built on. Checked the actual tarball's DT_NEEDED entries against a bare
-# ubuntu:22.04 plus the apt line above: every one resolves EXCEPT libtcl8.6 / libtk8.6, so
-# `import tkinter` fails while the rest of the stdlib (ssl, sqlite3, lzma, bz2, readline,
-# ctypes, curses, gdbm, uuid...) works. Left uninstalled on purpose — tkinter needs an X
-# toolchain no headless CI job uses, and `apt-get install python3-tk` would pull it in for
-# every python job's snapshot. If a workload ever needs tkinter, add `libtcl8.6 libtk8.6` to
-# the apt line above rather than swapping the interpreter build.
+# from the image it was built on. The linux-26.04-arm64 artifact's DT_NEEDED names are present
+# in the arm64 image and apt dependency set except for libtcl8.6 / libtk8.6. An amd64 probe
+# confirmed the tkinter import failure and other common stdlib imports; arm64 imports still
+# need a rebuilt-image smoke test. Tkinter is left out because headless jobs do not need X.
+# If a workload needs tkinter, add `libtcl8.6 libtk8.6` rather than swapping the interpreter.
 # ----------------------------------------------------------------------------------------
 
 # GitHub Actions runner agent (arm64). Pinned version — bump deliberately on patch day.

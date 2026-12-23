@@ -38,11 +38,18 @@ will fail at the image-build step. Minimum versions:
 
 These floors apply to the **deployer** — the host running `cdk deploy` / `npm run
 build:images`, which calls the `lambda-microvms` API. They do **not** apply inside the runner
-images: the guest only ever calls `lambda invoke` (the hook broker, ADR-021), so all three
-flavors ship Ubuntu 22.04's apt `awscli` — aws-cli **v1** (1.22.34 / botocore 1.23.34) — and
-that is sufficient. It is, however, the CLI whose **cold start** sizes the boot broker budget
-and whose botocore error wording the pre-warm's `warmed` check matches ([ADR-028](../DECISIONS.md)),
-so re-measure both before changing the guest CLI or base image.
+images: all seven flavors ship Ubuntu 26.04's apt `awscli` — aws-cli **v2**, 2.31.35 at the time
+of the 22.04 → 26.04 migration. That is *below* the deployer floor and has no `lambda-microvms`
+model; it is sufficient only because the guest itself calls nothing but `lambda invoke` (the
+hook broker, ADR-021) and never deploys microVM resources. CD respects that line: `deploy.yml`
+runs on these runners but deploys only `LCA-Mgmt`/`LCA-Web`, never an image (ADR-047).
+
+The guest CLI is also the one whose **cold start** the boot broker budget must cover and whose
+connect-error wording the pre-warm's `warmed` check matches
+([ADR-028](../DECISIONS.md#adr-028-v2)). The wording was re-checked against 2.31.35. The cold
+start was not: the recorded timings are from the previous aws-cli v1 guest, and v2's arm64
+snapshot-resumed timing is pending the image rebuild. Re-check both before changing the guest
+CLI or base image again.
 
 **Check before deploying:**
 ```bash

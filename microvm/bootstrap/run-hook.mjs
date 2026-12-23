@@ -121,11 +121,14 @@ const BROKER_CALL_TIMEOUT_MS = 15000;
 // attempts 1 AND 2 fail `spawnSync aws ETIMEDOUT` on all three flavors — every boot survived on
 // its LAST attempt, burning ~22 s of a 30 s hook deadline for one success, i.e. zero margin.
 //
-// The CLI in question is apt's aws-cli **v1** (1.22.34 / botocore 1.23.34 — see
-// microvm/Dockerfile.base), NOT the deploy host's v2: the ≥2.35.17 floor in spec 05 is a
-// deployer requirement for the `lambda-microvms` model, while the guest only calls plain
-// `lambda invoke`. Reproduced in ubuntu:22.04: 6.36 s cold vs 2.50 s repeated — the cold figure
-// sits right on the old 6 s bound, which is exactly why attempts 1 and 2 expired.
+// The CLI in that run was Ubuntu 22.04's apt aws-cli **v1** (1.22.34 / botocore 1.23.34),
+// reproduced in ubuntu:22.04 at 6.36 s cold vs 2.50 s repeated — the cold figure sits right on
+// the old 6 s bound, which is exactly why attempts 1 and 2 expired. The guest has since moved to
+// Ubuntu 26.04's apt aws-cli **v2** (2.31.35 — see microvm/Dockerfile.base). Those v1 numbers do
+// not describe it: v2's cold cost in an arm64 snapshot-resumed guest is unmeasured until the
+// images are rebuilt, so the budget below is deliberately left as sized for v1. The guest CLI
+// is still not the deployer's: the ≥2.35.17 floor in spec 05 is for the `lambda-microvms`
+// model, while the guest only calls plain `lambda invoke`.
 //
 // The hook timeout is NOT ours to pick freely: the API caps
 // `microvmHooks.runTimeoutInSeconds` at 60 s (`MicrovmHooksRunTimeoutInSecondsInteger`:
@@ -176,6 +179,10 @@ const PREWARM_REGION = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION 
 // ("Connect timeout on endpoint URL") is what a guest that DROPS rather than refuses the
 // loopback SYN produces. Matching only the first would report warmed=false on a warmup that
 // did all the work — the exact false signal the `warmed` flag exists to prevent.
+//
+// Both wordings were observed from the guest's CLI version, Ubuntu 26.04's apt aws-cli 2.31.35
+// (amd64 container, this exact command): closed port → the first, DROPped loopback SYN → the
+// second, no region → neither. They are unchanged from the aws-cli v1 guest.
 const PREWARM_REACHED_RE = /(Could not connect to the endpoint URL|Connect timeout on endpoint URL)/i;
 let prewarmed = false;
 

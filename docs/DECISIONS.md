@@ -792,7 +792,10 @@ gate. `mode='adopt'` is not an opt-out — it is treated as `label` until the M5
 standard-label map ships. `test/filter.test.mjs` and `test/flavor.test.mjs` pin both.
 
 ## ADR-028 — The boot broker budget is sized for a cold AWS CLI, and the CLI is warmed pre-snapshot (M4)
-**Status**: Accepted (v1) · amends the boot-budget half of [ADR-021](#adr-021)
+**Status**: Accepted (v2 — the runner images moved from Ubuntu 22.04 to 26.04, which changes the
+guest CLI from aws-cli v1 to v2; see [Amendment (v2)](#adr-028-v2) below. The decision and the
+budget are unchanged; every timing in the v1 text is a measurement of the **old** guest) ·
+amends the boot-budget half of [ADR-021](#adr-021)
 **Context**: ADR-021 put a bounded, retried `aws lambda invoke` on the boot critical path:
 `/run` cannot ACK until the JIT config is resolved, and the platform abandons the hook after
 the image's declared `microvmHooks.runTimeoutInSeconds`. That budget was sized off the
@@ -923,6 +926,26 @@ the new hook timeout and the pre-warm both live in the **image**, so they need a
 pre-warm adds one CLI invocation to each image build. Boot logs gain an `aws cli prewarm` line
 and an `ms` field per broker attempt; neither carries payload content (the capability token and
 the JIT config stay redacted per ADR-021).
+
+<a id="adr-028-v2"></a>
+**Amendment (v2) — the guest CLI is now aws-cli v2.** All seven flavors build from
+`ubuntu:26.04`, whose apt `awscli` is **aws-cli v2** (2.31.35 at migration time, on the distro's
+Python 3.14). It is still the distro package, and still not the deployer's CLI: 2.31.35 is below
+the `≥ 2.35.17` floor, which does not matter because the guest only calls `lambda invoke`.
+
+- *What was re-checked.* The prewarm command was run against apt aws-cli 2.31.35 in an
+  `ubuntu:26.04` **amd64** container. A closed loopback port exits 255 with `Could not connect to
+  the endpoint URL`; a loopback SYN dropped by iptables exits 255 with `Connect timeout on
+  endpoint URL`; no region exits 253 with `You must specify a region`. The two connect-phase
+  wordings are the ones `warmed` already matched, so the matcher is unchanged, and
+  `test/run-hook.test.mjs` now uses the captured v2 output.
+- *What is NOT known.* v2's cold and prewarmed duration in an **arm64, snapshot-resumed** guest.
+  The 6.36 s / 2.50 s figures above, and the statement that v1 is the slower of the two, are
+  about the previous guest and must not be quoted for this one. The 15 s × 2 budget is kept as
+  it was sized, not re-derived.
+- *What closes it.* After the images are rebuilt: `warmed: true` on the `aws cli prewarm` line of
+  each flavor's build log, and the `ms` of `broker invoke ok` on attempt 1 of a real boot,
+  comfortably inside 15 s. If attempt 1 expires, revisit decision 2 with that measurement.
 
 ## ADR-029 — Runs is run-primary with client-side grouping and an explicit partial flag (M4)
 **Status**: Accepted (v1) · refines [ADR-023](#adr-023) · [spec 04](specs/04-web-ui.md) § Runs
@@ -4384,7 +4407,8 @@ rows themselves look ordinary, which is the point.
 
 ## ADR-062 — The node flavor bakes Playwright's browser host libraries (Chromium + WebKit)
 
-**Status**: Accepted (v2 — v1 said "node flavor is where these jobs already land", but
+**Status**: Accepted (v3 — the package set moved to Ubuntu 26.04 / playwright-core v1.66.1; see
+[Amendment (v3)](#adr-062-v3) below. v2 — v1 said "node flavor is where these jobs already land", but
 pihole-agent's repo label routes to the **docker** flavor (its jobs need the daemon), so the
 first rebuilt node image fixed nothing for the job that motivated this ADR; v2 bakes the
 identical layer into `Dockerfile.docker` as well. The two copies must stay in lockstep —
@@ -4433,6 +4457,33 @@ leave every iPhone-emulation project red.
 per ADR-047/ADR-049) and re-check cold boot stays inside the ADR-028 budget. The package
 list is pinned to playwright-core v1.64.0's registry; a future Playwright major may extend
 it (same patch-day discipline as every other pin in the flavor Dockerfiles).
+
+<a id="adr-062-v3"></a>
+**Amendment (v3) — Ubuntu 26.04 / playwright-core v1.66.1.** The runner images moved from
+`ubuntu:22.04` to `ubuntu:26.04`, where some Jammy package names are no longer available. Both
+layers now install the union of playwright-core **v1.66.1**'s `nativeDeps['ubuntu26.04-arm64']` chromium +
+webkit lists (62 packages; upstream still defines arm64 as a copy of x64) plus this ADR's five
+deliberate packages: `libflite1`, `libgraphene-1.0-0`, `libwebpmux3`, `fonts-liberation` and
+`fonts-unifont`. Upstream's 26.04 webkit list now includes `libflite1` itself, so the total is
+**66**. The scope decisions above (WebKit in; Firefox, xvfb and the full font set out) and the
+node/docker lockstep are unchanged.
+
+- *Changed names.* Mostly the 64-bit `time_t` renames (`libasound2t64`, `libglib2.0-0t64`,
+  `libcups2t64`, …) and soname bumps (`libicu78`, `libxml2-16`, `libx264-165`, `libavif16`,
+  `libvpx12`). Upstream also dropped some names from the 26.04 list (`libegl1`, `libsoup-3.0-0`,
+  `libnotify4`, …); they are not re-added here, since no launch has shown them missing.
+- *Verified.* All 66 names exist in Resolute's arm64 indexes, and the whole layer resolves for
+  arm64 on top of the real arm64 `ubuntu:26.04` image's package state: ≈755 MB installed over the
+  node toolchain layer by apt's estimate, against ≈570 MB for the 22.04 set.
+- *Older Playwright pins lack native support.* Playwright added its `ubuntu26.04-arm64` browser
+  builds in **1.61**. With 1.60.0, `playwright install` reports `Playwright does not support webkit
+  on ubuntu26.04-arm64`; older versions may select an unsupported fallback instead. For native
+  WebKit support, consumers need ≥ 1.61.
+- *Launched on amd64 only.* An amd64 transposition of `Dockerfile.node` builds, and Playwright
+  1.66.1's Chromium and WebKit (iPhone 14 descriptor) both launch and render in it as `runner`.
+- *Pending.* No arm64 image has been built or booted from this revision. A Chromium and a WebKit
+  launch on the rebuilt node **and** docker flavors is what proves the set, exactly as the three
+  additions in v1 were only found by a real launch.
 
 ## ADR-063 — The Reaper reconciles the QUEUE: stranded queued jobs are re-provisioned, not just closed (M5 fix)
 **Status**: Accepted (v1) · completes [ADR-061](#adr-061) (which fixed the books but left the
