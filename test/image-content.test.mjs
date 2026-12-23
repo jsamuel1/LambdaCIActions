@@ -664,7 +664,7 @@ test('no flavor description names a tool-cache folder its Dockerfile does not ba
 
 test('the flavor smoke workflow asserts the versions its images actually bake', () => {
   // flavor-smoke.yml is the only thing that can observe a tool-cache HIT (ADR-053), and it does
-  // so against HARDCODED paths (`.../go/1.25.12/arm64`, `21.0.12-8`, `1\.97\.1`). Those are
+  // so against HARDCODED paths (`.../go/1.27.5/arm64`, `21.0.12-8`, `1\.97\.1`). Those are
   // copies of Dockerfile ARGs, so bumping a toolchain desynchronises them silently — and the
   // resulting smoke failure reads as a broken image rather than a stale workflow. ADR-053
   // decision 2 says a cache path is derived from one ARG and never repeated; YAML cannot
@@ -674,15 +674,15 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
     path.join(REPO_ROOT, '.github', 'workflows', 'flavor-smoke.yml'),
     'utf8',
   );
-  // The workflow greps with escaped dots (`go1\.25\.12`) — the same literal for our purposes.
   // Comment lines are stripped first: this file documents the wrong-folder defect in prose and
   // uses `<ver>` placeholders, so a whole-file scan would grade the commentary rather than the
   // assertions — the same trap the executed-instructions test below pins for Dockerfiles.
-  const plain = wf
+  const executed = wf
     .split('\n')
     .filter((line) => !/^\s*#/.test(line))
-    .join('\n')
-    .replace(/\\\./g, '.');
+    .join('\n');
+  // The rust job greps with escaped dots (`1\.97\.1`) — the same literal for our purposes.
+  const plain = executed.replace(/\\\./g, '.');
   const arg = (flavor, name) => {
     const df = instructions(`Dockerfile.${flavor}`);
     const value = df.match(new RegExp(`ARG ${name}=([^\\s\\\\]+)`))?.[1];
@@ -700,16 +700,30 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
     assert.equal(version, jdkDir, `smoke asserts JDK ${version}, image bakes ${jdkDir}`);
   }
 
-  // go: the cache path and the `go version` string must both track GO_VERSION.
+  // go: the cache path and the `go version` line must both track GO_VERSION. Every version is
+  // captured as a COMPLETE token from the go job alone and compared for equality: a substring
+  // search accepts go1.27.50 for a 1.27.5 pin, and a whole-file one accepts another job's text.
   const goVersion = arg('go', 'GO_VERSION');
-  const goPaths = [...plain.matchAll(/\bgo\/(\d+\.\d+\.\d+)\/arm64/g)].map((m) => m[1]);
+  const goJob = executed.match(/^ {2}go:\n(?:(?: {3,}.*)?\n)*/m)?.[0];
+  assert.ok(goJob, 'flavor-smoke.yml must define a go job');
+  const goPaths = [...goJob.matchAll(/\/go\/([^/\s"']+)\/arm64/g)].map((m) => m[1]);
   assert.ok(goPaths.length > 0, 'the go smoke job must assert a concrete tool-cache path');
   for (const version of goPaths) {
     assert.equal(version, goVersion, `smoke asserts go ${version}, image bakes ${goVersion}`);
   }
-  assert.ok(
-    plain.includes(`go${goVersion}`),
-    `the go smoke job must assert \`go version\` reports go${goVersion}`,
+  // `-Fx` (fixed string, whole line) is part of the contract: without it the smoke run itself
+  // would accept a longer patch number.
+  assert.deepEqual(
+    [...goJob.matchAll(/^\s*grep -Fxq '([^']*)' \/tmp\/go-version$/gm)].map((m) => m[1]),
+    [`go version go${goVersion} linux/arm64`],
+    `the go smoke job must assert the whole \`go version\` line reports go${goVersion}`,
+  );
+  // The requested line must be the baked one, or setup-go misses the cache and downloads.
+  const goLine = goVersion.split('.').slice(0, 2).join('.');
+  assert.equal(
+    goJob.match(/go-version:\s*'([^']+)'/)?.[1],
+    goLine,
+    `the go smoke job must request Go ${goLine}, the line Dockerfile.go bakes`,
   );
 
   // rust: no tool cache is involved, so the pin is the rustc version the smoke job greps for.
