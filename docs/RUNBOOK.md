@@ -405,6 +405,35 @@ CD runs `flavors:reconcile --no-image-check` as a **report-only** step, so drift
 deploy summary. It never builds: an image build is deploy-touching, and the CD job is itself a
 microVM, so it cannot honour the quiesce precondition (ADR-049).
 
+### Runner agent cutoff
+
+GitHub retires runner agent versions. Past the runtime cutoff the listener connects, is refused
+(`Runner version v… is deprecated and cannot receive messages`) and exits, so every flavor stops
+taking jobs at once. Our images are fixed snapshots, so only a rebuild moves them.
+
+```bash
+npm run runner:freshness                        # the version pinned in microvm/Dockerfile.*
+npm run runner:freshness -- --version <x.y.z>    # the version the published images carry
+```
+
+| exit | meaning | do |
+|---|---|---|
+| 0 | supported: no cutoff scheduled, or it is more than 21 days away | nothing |
+| 1 | a registration or runtime cutoff has passed or is within 21 days | bump and rebuild, below |
+| 2 | unknown: no usable answer from GitHub, or the Dockerfile pins disagree | fix the read and re-run; this is not a pass |
+
+**Owner:** the deployment operator. **Cadence:** weekly, by hand, until the check is scheduled in
+the platform (ADR-065). **Cutoff source:** GitHub's
+[repository end-of-life schedule](https://docs.github.com/en/rest/actions/self-hosted-runners#get-runner-version-end-of-life-schedule-for-a-repository),
+read with a `gh` login that has admin access to the repo. Run it from a workstation, never from one
+of our own runners: they stop at the cutoff, and the check would stop with them.
+
+**On exit 1:** set `RUNNER_VERSION` to the current
+[`actions/runner` release](https://github.com/actions/runner/releases) in every
+`microvm/Dockerfile.*`, land it, rebuild every flavor as above, reconcile, then run a real job on
+each catalog label. The check reads the source pin, so it goes green at the bump. The images stay
+stale until they are rebuilt, and only a finished job proves they are not.
+
 ### A job that stays queued forever
 
 Symptom: GitHub shows the job `QUEUED` indefinitely, nothing in Provision's logs, no run row.

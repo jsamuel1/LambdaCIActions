@@ -1,0 +1,88 @@
+// Runner agent cutoff check (ADR-065). Offline: GitHub's answer is always injected.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { checkFreshness, pinnedRunnerVersion } from '../scripts/runner-freshness.mjs';
+
+const SCRIPT = fileURLToPath(new URL('../scripts/runner-freshness.mjs', import.meta.url));
+const V = '2.339.1';
+const NOW = Date.parse('2026-12-24T00:00:00Z');
+const answer = (registration, runtime) => ({
+  runner_version: V,
+  registration_deprecates_at: registration,
+  runtime_deprecates_at: runtime,
+});
+
+const cases = [
+  ['no cutoff scheduled', answer(null, null), 'supported'],
+  ['cutoff beyond the warning window', answer(null, '2027-02-20T00:00:00Z'), 'supported'],
+  ['cutoff exactly at the warning window', answer(null, '2027-01-14T00:00:00Z'), 'near'],
+  ['registration cutoff is the earlier one', answer('2026-12-30T00:00:00Z', '2027-06-01T00:00:00Z'), 'near'],
+  ['runtime cutoff passed', answer(null, '2026-09-24T15:30:55Z'), 'expired'],
+  ['cutoff is now', answer('2026-12-24T00:00:00Z', null), 'expired'],
+  ['one usable date does not excuse a bad one', answer('soon', '2027-06-01T00:00:00Z'), 'unknown'],
+  ['missing field is not null', { runner_version: V, runtime_deprecates_at: null }, 'unknown'],
+  ['answer for another version', { ...answer(null, null), runner_version: '2.338.2' }, 'unknown'],
+  ['error document', { message: 'Not Found', status: '404' }, 'unknown'],
+  ['null body', null, 'unknown'],
+];
+
+for (const [name, body, status] of cases) {
+  test(`runner freshness: ${name} → ${status}`, () => {
+    const r = checkFreshness({ version: V, now: NOW, fetch: () => body });
+    assert.equal(r.status, status, r.reason);
+  });
+}
+
+test('runner freshness: a failed read is unknown, not supported', () => {
+  const fetch = () => {
+    throw new Error('HTTP 403');
+  };
+  const r = checkFreshness({ version: V, now: NOW, fetch });
+  assert.equal(r.status, 'unknown');
+  assert.match(r.reason, /HTTP 403/);
+});
+
+test('runner freshness: divergent or missing catalog pins are refused', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-pins-'));
+  try {
+    const flavors = ['a', 'b'].map((name) => ({ name, dockerfile: `Dockerfile.${name}` }));
+    fs.writeFileSync(path.join(dir, 'flavors.json'), JSON.stringify({ flavors }));
+    fs.writeFileSync(path.join(dir, 'Dockerfile.a'), 'ARG RUNNER_VERSION=2.339.1\n');
+    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'ARG RUNNER_VERSION=2.335.1\n');
+    assert.throws(() => pinnedRunnerVersion(dir), /a=2\.339\.1 b=2\.335\.1/);
+    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'FROM scratch\n');
+    assert.throws(() => pinnedRunnerVersion(dir), /b=missing/);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+// The exit code is what a scheduler alerts on, so run the real CLI against a stub `gh`.
+test('runner freshness: exit code is 0 supported, 1 stale, 2 unknown', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-gh-'));
+  try {
+    const run = (ghScript) => {
+      fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/sh\n${ghScript}\n`, { mode: 0o755 });
+      return spawnSync(process.execPath, [SCRIPT, '--version', V], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` },
+      });
+    };
+    const echo = (body) => `echo '${JSON.stringify(body)}'`;
+    assert.equal(run(echo(answer(null, null))).status, 0);
+    const stale = run(echo(answer(null, '2026-09-24T15:30:55Z')));
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /EXPIRED/);
+    const denied = run('echo "gh: Must have admin rights (HTTP 403)" >&2; exit 1');
+    assert.equal(denied.status, 2);
+    assert.match(denied.stderr, /UNKNOWN.*HTTP 403/);
+    assert.equal(run('echo not-json').status, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+});

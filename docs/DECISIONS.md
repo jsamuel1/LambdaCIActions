@@ -4631,3 +4631,36 @@ flip to fail-closed per job with `CSCF_FAIL_CLOSED=1`. The service-managed
 - SSC is preview, us-west-2 supported; decisions add latency per *downloaded* (uncached)
   package and are skipped for cache hits, git deps, and local paths — coverage is best-effort
   by design.
+## ADR-065 — Runner agent cutoff is read from GitHub, by a command that is not run on our runners (M6)
+**Status**: Accepted (v1) · relates to [ADR-041](#adr-041) (where the refusal was found) and
+[ADR-049](#adr-049) (image publication)
+
+**Context**: GitHub stopped runner agent 2.335.1 from receiving jobs on 2026-09-24. Every flavor
+image pinned it, and it was found on 2026-11-13 by an unrelated smoke run. Nothing in the repo
+compared the pin with GitHub's support window.
+
+**Decision**: `npm run runner:freshness` reads GitHub's per-version end-of-life schedule for the
+repo and exits 0 (supported), 1 (cutoff passed or within 21 days) or 2 (no usable answer). It is
+read-only and its tests are offline. The operator runs it weekly by hand; the procedure is in
+`docs/RUNBOOK.md`, "Runner agent cutoff". Scheduling it is deferred to a follow-up.
+
+- **GitHub's dates, not the pin's age.** The 63-day update window starts when a newer version
+  becomes *available*, which can differ from its release date, and a critical fix can shorten it.
+  A `null` date is GitHub's answer that nothing is scheduled.
+- **No answer is not a pass.** A failed read, a missing field, a bad date or a schedule for
+  another version is exit 2.
+
+**Alternatives rejected**:
+
+- _A step in our own CI._ CI runs on the images being checked, so it stops when they do. The
+  endpoint also needs repository admin access, which `GITHUB_TOKEN` cannot be granted.
+- _A test in `npm test`._ It would make an offline suite depend on GitHub and on the date.
+- _Rebuild automatically on exit 1._ An image rebuild needs a drained fleet and an operator
+  (ADR-049).
+
+**Consequences**:
+
+- Until it is scheduled, a missed weekly run goes unnoticed. A scheduled Lambda could use the
+  GitHub App's existing `administration` permission, but needs a control-plane deploy.
+- It checks the source pin. After a bump it is green before the images are rebuilt, so the
+  rebuild and a real job per flavor remain the proof.
