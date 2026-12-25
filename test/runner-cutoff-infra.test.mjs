@@ -276,7 +276,7 @@ test('a malformed target stops the synth', () => {
   }
 });
 
-test('a missing or divergent pin stops the synth', () => {
+test('a missing, divergent or repeated pin stops the synth', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-pins-'));
   try {
     const flavors = ['a', 'b'].map((name) => ({ name, dockerfile: `Dockerfile.${name}` }));
@@ -286,6 +286,11 @@ test('a missing or divergent pin stops the synth', () => {
     assert.throws(() => synth(REPO, { microvmDir: dir }), /a=2\.339\.1 b=2\.335\.1/);
     fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'FROM scratch\n');
     assert.throws(() => synth(REPO, { microvmDir: dir }), /b=missing/);
+    fs.writeFileSync(
+      path.join(dir, 'Dockerfile.b'),
+      'ARG RUNNER_VERSION=2.339.1\nARG RUNNER_VERSION=2.335.1\n',
+    );
+    assert.throws(() => synth(REPO, { microvmDir: dir }), /a=2\.339\.1 b=ambiguous/);
   } finally {
     fs.rmSync(dir, { recursive: true });
   }

@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readPinnedRunnerVersion } from '../src/shared/runner-cutoff.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MICROVM = path.join(REPO_ROOT, 'microvm');
@@ -425,14 +426,7 @@ test('every flavor Dockerfile bakes the run-hook server and exposes its port', (
 test('every flavor pins the same runner agent version', () => {
   // A flavor that drifts to a different agent version is a support problem that only shows
   // up on that one flavor's jobs.
-  const catalog = JSON.parse(read('flavors.json'));
-  const versions = new Set(
-    catalog.flavors.map(
-      (f) => instructions(f.dockerfile).match(/ARG RUNNER_VERSION=([\d.]+)/)?.[1],
-    ),
-  );
-  assert.equal(versions.size, 1, `runner agent versions diverge across flavors: ${[...versions]}`);
-  assert.ok(!versions.has(undefined), 'a flavor Dockerfile has no pinned RUNNER_VERSION');
+  assert.match(readPinnedRunnerVersion(MICROVM), /^\d+\.\d+\.\d+$/);
 });
 
 test('no flavor chowns a directory nothing created (image build would fail)', () => {

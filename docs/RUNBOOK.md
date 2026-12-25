@@ -450,7 +450,7 @@ npm run runner:freshness -- --version 2.335.1   # a version some published image
 |---|---|---|
 | 0 | supported: no cutoff scheduled, or it is more than 21 days away | nothing |
 | 1 | a registration or runtime cutoff has passed or is within 21 days | [move to a new version](#move-to-a-new-runner-version) |
-| 2 | unknown: no usable answer from GitHub, or the Dockerfile pins disagree | fix the read and re-run; this is not a pass |
+| 2 | unknown: no usable answer from GitHub, or a Dockerfile pin is missing, repeated or different | fix the read and re-run; this is not a pass |
 
 Never run it from one of our own runners: they stop at the cutoff, and the check would stop with
 them.
@@ -469,22 +469,35 @@ lca_env=dev
 lca_profile='your-aws-profile'
 ```
 ```bash
-pin() { sed -n "s/^$1=//p" .env.local; }
-lca_account=$(pin LCA_DEPLOY_ACCOUNT)
-lca_region=$(pin LCA_DEPLOY_REGION)
-lca_aws() { aws --profile "$lca_profile" --region "$lca_region" "$@"; }
+unset lca_target
+read_pin() {
+  node --input-type=module -e '
+    import { loadEnvLocal, validateTarget } from "./lib/deploy-env.ts";
+    const t = validateTarget(loadEnvLocal("."), { env: process.argv[1] });
+    console.log(t.account, t.region, t.env ?? "unset");' "$1"
+}
 on_target() {
-  if [ -n "$lca_account" ] && [ -n "$lca_region" ] && [ "$(pin LCA_DEPLOY_ENV)" = "$lca_env" ] &&
-     [ "$(lca_aws sts get-caller-identity --query Account --output text)" = "$lca_account" ]
-  then echo "on target: $lca_env, account $lca_account, region $lca_region"
-  else echo "NOT ON TARGET: check .env.local, lca_env, lca_profile and your sign-in" >&2; return 1
+  local want=${1:-$lca_env} pin account region env
+  lca_region=
+  if pin=$(read_pin "$want") && read -r account region env <<< "$pin" &&
+     [ "$env" = "$want" ] && [ "${lca_target:-$pin}" = "$pin" ] &&
+     [ "$(aws --profile "$lca_profile" --region "$region" \
+          sts get-caller-identity --query Account --output text)" = "$account" ]
+  then lca_target=$pin lca_region=$region
+       echo "on target: $env, account $account, region $region"
+  else echo "NOT ON TARGET: check .env.local, lca_env, lca_profile and your sign-in." \
+            "If you changed the pin, paste this setup again." >&2; return 1
   fi
 }
+lca_aws() { aws --profile "$lca_profile" --region "${lca_region:?run on_target first}" "$@"; }
 on_target
 ```
 
-Go on only if it prints `on target`. `on_target && …` below repeats the check before anything that
-writes, and runs nothing if it fails. Pin values must be unquoted.
+Go on only if it prints `on target`. Every block below starts with `on_target`, which reads the pin again
+with the parser the deploy uses and compares it with your sign-in. If that fails, the rest of the block
+runs nothing. It also refuses once the pin differs from the one this shell started with: paste the
+setup again to move to the new target. In the dev drill it is `on_target dev`, which refuses every
+other environment.
 
 #### Turn the scheduled check on
 
@@ -492,6 +505,7 @@ It is **off unless a repository is configured**. An environment without one has 
 and no alarms, so its silence says nothing about the runner agent. Check which you have:
 
 ```bash
+on_target
 lca_aws cloudformation describe-stacks --stack-name "LCA-Control-$lca_env" \
   --query "Stacks[0].Outputs[?OutputKey=='RunnerCutoffMonitor'].OutputValue" --output text
 # the repository it reads through, or "disabled" (empty: deployed before this check existed)
@@ -501,20 +515,25 @@ Set the repository in `.env.local`, next to the deploy pin. It must be one the e
 App is installed on.
 
 ```bash
-LCA_DEPLOY_ENV=dev                                  # required with the next line
-LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions     # dev's target; other environments set their own
+# Required with the next setting.
+LCA_DEPLOY_ENV=dev
+# dev's target. Other environments set their own.
+LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions
 ```
+
+Keep comments on their own lines: after a value, a comment becomes part of the value.
 
 `-c runnerCutoffRepo=owner/repo` does the same for one deploy and wins over the file. Prefer the
 file: **a later Control deploy without the setting deletes the check and its alarms.** A malformed or
-empty value, or Dockerfile pins that are missing or disagree, stop the synth. CI never deploys this
-stack.
+empty value stops the synth, and so does a Dockerfile pin that is missing, declared twice or different
+from the others. CI never deploys this stack.
 
 #### When a runner-cutoff alarm fires
 
 Read the last results. This separates the cases:
 
 ```bash
+on_target
 lca_aws logs filter-log-events --log-group-name "/aws/lambda/lca-$lca_env-runner-cutoff" \
   --filter-pattern '"runner cutoff check"' \
   --start-time $(( ($(date +%s) - 3 * 86400) * 1000 )) --query 'events[].message' --output text
@@ -570,6 +589,7 @@ image still carries it.
 
 1. Record what is live, for every catalog flavor:
    ```bash
+   on_target
    for flavor in $(node -p "require('./microvm/flavors.json').flavors.map(f => f.name).join(' ')"); do
      arn=$(lca_aws ssm get-parameter --name "/lca/$lca_env/config/image-arn-$flavor" \
        --query Parameter.Value --output text)
@@ -609,19 +629,20 @@ alarm_email='you@example.com'
 `jsamuel1/LambdaCIActions`.
 
 ```bash
-npm ci && npm run build && npm run build:web && on_target &&
+npm ci && npm run build && npm run build:web && on_target dev &&
   npx cdk diff LCA-Control-dev --exclusively --profile "$lca_profile" \
     -c env=dev -c alarmEmail="$alarm_email"
 ```
 ```bash
-on_target &&
+on_target dev &&
   npx cdk deploy LCA-Control-dev --exclusively --profile "$lca_profile" \
     -c env=dev -c alarmEmail="$alarm_email" &&
   deployed_at=$(date +%s) && echo "deployed_at=$deployed_at"
 ```
 
 Write down the `deployed_at=…` line. Only evidence from after it counts, and you need it again if you
-continue in a new shell. (In a new shell, repeat the setup above and then paste that line.)
+continue in a new shell. (In a new shell, repeat the setup above and then paste that line.) If the dev
+pin itself changes, start the drill again: evidence from the old target does not count for the new one.
 
 Repeat any other `-c` flags this environment is normally deployed with, such as `-c rewrite=true`;
 the diff shows what leaving one out would undo. That includes `alarmEmail`, on every later deploy.
@@ -630,6 +651,7 @@ the diff shows what leaving one out would undo. That includes `alarmEmail`, on e
 nothing.
 
 ```bash
+on_target dev
 topic=$(lca_aws cloudformation describe-stacks --stack-name LCA-Control-dev \
   --query "Stacks[0].Outputs[?OutputKey=='AlarmTopicArn'].OutputValue" --output text)
 lca_aws sns list-subscriptions-by-topic --topic-arn "$topic" \
@@ -642,6 +664,7 @@ Expect your address with an ARN, not `PendingConfirmation`.
 λ by hand. On a first deploy both alarms start in `ALARM`, because there is no result yet.
 
 ```bash
+on_target dev
 lca_aws logs filter-log-events --log-group-name /aws/lambda/lca-dev-runner-cutoff \
   --filter-pattern '"runner cutoff check"' --start-time "${deployed_at:?}000" \
   --query 'events[].[timestamp,message]' --output text
@@ -655,6 +678,7 @@ at the start of that record and look up its datapoint and the alarms:
 run_ms=1234567890123
 ```
 ```bash
+on_target dev
 lca_aws cloudwatch get-metric-statistics --namespace LambdaCIActions \
   --metric-name RunnerCutoffAtRisk --dimensions Name=env,Value=dev --statistics Maximum --period 60 \
   --start-time "$(( run_ms / 60000 * 60 - 60 ))" --end-time "$(( run_ms / 60000 * 60 + 120 ))"
@@ -669,12 +693,12 @@ datapoint are the proof.
 
 **3. Notification (synthetic evidence).** Get approval first: this sends a real alarm. It writes one
 false bad sample to the dev metric. That proves the alarm and the email, not the λ, so label it
-synthetic wherever you record it. The block re-checks the target and that the alarm is `OK`, and
-writes nothing otherwise.
+synthetic wherever you record it. The block writes only if the current pin is still the dev target you
+set up, your sign-in is that account, and the alarm there is `OK`.
 
 ```bash
 unset injected_at
-on_target &&
+on_target dev &&
   [ "$(lca_aws cloudwatch describe-alarms --alarm-names lca-dev-runner-cutoff \
         --query 'MetricAlarms[0].StateValue' --output text)" = OK ] &&
   now=$(date +%s) &&
@@ -686,6 +710,7 @@ on_target &&
 Write down the `injected_at=…` line. This lists only what happened after it:
 
 ```bash
+on_target dev
 lca_aws cloudwatch describe-alarm-history --alarm-name lca-dev-runner-cutoff \
   --start-date "${injected_at:?}" --scan-by TimestampAscending \
   --query 'AlarmHistoryItems[].[Timestamp,HistoryItemType,HistorySummary]' --output text
@@ -700,6 +725,7 @@ next 15 hours would be reported late.
 above also shows `Alarm updated from ALARM to OK`. Confirm that real runs caused it:
 
 ```bash
+on_target dev
 lca_aws logs filter-log-events --log-group-name /aws/lambda/lca-dev-runner-cutoff \
   --filter-pattern '"runner cutoff check"' --start-time "${injected_at:?}000" \
   --query 'events[].[timestamp,message]' --output text

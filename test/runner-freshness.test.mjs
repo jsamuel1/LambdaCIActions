@@ -71,7 +71,17 @@ test('runner freshness: a failed read is unknown, not supported', () => {
   assert.match(r.reason, /HTTP 403/);
 });
 
-test('runner freshness: divergent or missing catalog pins are refused', () => {
+/** Second declarations a Dockerfile could carry after `ARG RUNNER_VERSION=2.339.1`. */
+const DUPLICATE_PINS = [
+  'ARG RUNNER_VERSION=2.335.1',
+  'ARG RUNNER_VERSION=2.339.1',
+  '  arg RUNNER_VERSION="2.335.1"',
+  'ARG NODE_MAJOR=24 RUNNER_VERSION=2.335.1',
+  'ENV RUNNER_VERSION=2.335.1',
+  'ENV A=1 \\\n    RUNNER_VERSION=2.335.1',
+];
+
+test('runner freshness: divergent, missing or repeated catalog pins are refused', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-pins-'));
   try {
     const flavors = ['a', 'b'].map((name) => ({ name, dockerfile: `Dockerfile.${name}` }));
@@ -81,6 +91,18 @@ test('runner freshness: divergent or missing catalog pins are refused', () => {
     assert.throws(() => pinnedRunnerVersion(dir), /a=2\.339\.1 b=2\.335\.1/);
     fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'FROM scratch\n');
     assert.throws(() => pinnedRunnerVersion(dir), /b=missing/);
+
+    // One file that declares it twice is ambiguous wherever and however the second one is written.
+    for (const second of DUPLICATE_PINS) {
+      fs.writeFileSync(path.join(dir, 'Dockerfile.b'), `ARG RUNNER_VERSION=2.339.1\n${second}\n`);
+      assert.throws(() => pinnedRunnerVersion(dir), /b=ambiguous\(2 declarations\)/, second);
+    }
+    // A comment or an expansion is not a declaration.
+    fs.writeFileSync(
+      path.join(dir, 'Dockerfile.b'),
+      '# ARG RUNNER_VERSION=2.335.1\nARG RUNNER_VERSION=2.339.1\nRUN echo ${RUNNER_VERSION} $RUNNER_VERSION\n',
+    );
+    assert.equal(pinnedRunnerVersion(dir), '2.339.1');
   } finally {
     fs.rmSync(dir, { recursive: true });
   }

@@ -28,8 +28,10 @@ it. Decide now which path you are on.
 **Recommended — vanity domain.** Add to `.env.local` (see `.env.local.example`):
 
 ```sh
-LCA_CONSOLE_HOSTED_ZONE_ID=Z01234567ABCDEFGHIJK   # bare id, not /hostedzone/...
-LCA_CONSOLE_ZONE_NAME=example.com                 # zone apex
+# bare id, not /hostedzone/...
+LCA_CONSOLE_HOSTED_ZONE_ID=Z01234567ABCDEFGHIJK
+# zone apex
+LCA_CONSOLE_ZONE_NAME=example.com
 ```
 
 The hostname is derived: `lambdaciactions.<zone>` for **prod**, `<env>.lambdaciactions.<zone>`

@@ -26,17 +26,28 @@ export interface CutoffVerdict {
   detail?: string;
 }
 
-/** The one version every catalog Dockerfile pins; throws if any is missing or they disagree. */
+/**
+ * A Dockerfile's pin. Every mention of RUNNER_VERSION that is not a `$RUNNER_VERSION` expansion
+ * counts as a declaration (a second ARG, an ENV, a shell assignment). Which one a build would use
+ * depends on stage and order, so more than one is refused, even when the values agree.
+ */
+function dockerfilePin(text: string): string {
+  const instructions = text.replace(/^\s*#.*$/gm, '');
+  const declared = instructions.match(/(?<![\w$]|\$\{)RUNNER_VERSION\b/g)?.length ?? 0;
+  if (declared > 1) return `ambiguous(${declared} declarations)`;
+  return /^ARG RUNNER_VERSION=(\d+\.\d+\.\d+)\s*$/m.exec(instructions)?.[1] ?? 'missing';
+}
+
+/** The one version every catalog Dockerfile pins, once each; throws on anything else. */
 export function readPinnedRunnerVersion(microvmDir: string): string {
   const { flavors } = JSON.parse(
     fs.readFileSync(path.join(microvmDir, 'flavors.json'), 'utf8'),
   ) as { flavors: { name: string; dockerfile: string }[] };
-  const pins = flavors.map((f) => {
-    const text = fs.readFileSync(path.join(microvmDir, f.dockerfile), 'utf8');
-    return /^ARG RUNNER_VERSION=(\d+\.\d+\.\d+)\s*$/m.exec(text)?.[1] ?? 'missing';
-  });
+  const pins = flavors.map((f) =>
+    dockerfilePin(fs.readFileSync(path.join(microvmDir, f.dockerfile), 'utf8')),
+  );
   const distinct = [...new Set(pins)];
-  if (distinct.length !== 1 || distinct[0] === 'missing') {
+  if (distinct.length !== 1 || !/^\d/.test(distinct[0])) {
     const detail = flavors.map((f, i) => `${f.name}=${pins[i]}`).join(' ');
     throw new Error(`catalog Dockerfiles do not share one RUNNER_VERSION pin: ${detail}`);
   }

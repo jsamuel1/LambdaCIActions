@@ -4,9 +4,14 @@
 // create-github-app.mjs) MUST run against an explicitly pinned account+region.
 // The pin lives in `.env.local` at the repo root (gitignored; see .env.local.example):
 //
-//   LCA_DEPLOY_ACCOUNT=123456789012   # required — 12-digit target account
-//   LCA_DEPLOY_REGION=us-west-2       # required — target region
-//   AWS_PROFILE=some-profile          # optional — exported for child aws calls
+//   # required — 12-digit target account
+//   LCA_DEPLOY_ACCOUNT=123456789012
+//   # required — target region
+//   LCA_DEPLOY_REGION=us-west-2
+//   # optional — exported for child aws calls
+//   AWS_PROFILE=some-profile
+//
+// A comment needs its own line: after a value it becomes part of the value.
 //
 // ...or, when no `.env.local` exists, in the PROCESS ENVIRONMENT under the same names
 // (ADR-047). A checkout on a CI runner is a fresh clone: it cannot carry a gitignored

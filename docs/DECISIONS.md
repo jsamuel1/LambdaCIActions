@@ -4655,7 +4655,7 @@ The scheduled check (v2):
 - **One policy.** `src/shared/runner-cutoff.ts` holds the pin reader and the verdict rules for the
   command, the λ and the synth. The command imports it as TypeScript source, which our Node floor
   runs without a build. The synth reads the pin from every catalog Dockerfile and bakes it into the
-  λ; a missing or divergent pin stops the synth.
+  λ; a pin that is missing, divergent or declared twice in one file stops the synth.
 - **One configured repository, no default.** `-c runnerCutoffRepo=` or `LCA_RUNNER_CUTOFF_REPO` in an
   `.env.local` that also names its environment. Unset deploys no λ and no alarms, and the
   `RunnerCutoffMonitor` stack output reads `disabled`. A tenant's repository is never used.
