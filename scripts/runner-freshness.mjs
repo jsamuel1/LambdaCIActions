@@ -50,8 +50,22 @@ export function pinnedRunnerVersion(microvmDir = path.join(REPO_ROOT, 'microvm')
 }
 
 /**
+ * Epoch ms of a complete RFC 3339 timestamp (the API's `date-time`), else NaN. `Date.parse` alone
+ * is too lenient: it accepts a bare year and rolls Feb 30 into March, so the date must round-trip.
+ */
+function parseTimestamp(value) {
+  const m =
+    typeof value === 'string' &&
+    /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!m) return NaN;
+  const wall = Date.parse(`${m[1]}Z`);
+  if (Number.isNaN(wall) || new Date(wall).toISOString().slice(0, 19) !== m[1]) return NaN;
+  return Date.parse(value);
+}
+
+/**
  * GitHub's answer → verdict. A `null` date is a real answer ("no date is currently scheduled").
- * A missing field, another version's schedule, or an unparseable date is no answer: `unknown`.
+ * A missing field, another version's schedule, or an invalid timestamp is no answer: `unknown`.
  */
 export function evaluateCutoffs({ version, body, now, warnDays = DEFAULT_WARN_DAYS }) {
   const unknown = (reason) => ({ status: 'unknown', version, reason });
@@ -63,7 +77,7 @@ export function evaluateCutoffs({ version, body, now, warnDays = DEFAULT_WARN_DA
   for (const field of CUTOFF_FIELDS) {
     const value = body[field];
     if (value === null) continue;
-    const at = typeof value === 'string' ? Date.parse(value) : NaN;
+    const at = parseTimestamp(value);
     if (Number.isNaN(at)) return unknown(`${field} is ${JSON.stringify(value) ?? 'missing'}`);
     cutoffs.push({ field, value, at });
   }
