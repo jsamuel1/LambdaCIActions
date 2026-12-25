@@ -96,8 +96,138 @@ test('the alarm reads the exact metric, breaches on 1 and on silence, and notifi
   });
 });
 
+test('the missed-run alarm counts results per hour and breaches on 15 empty hours', () => {
+  const topic = only(on, 'AWS::SNS::Topic', (p) => p.TopicName === 'lca-test-alarms');
+  const { AlarmDescription, Metrics, ...alarm } = alarmsOf(on)['lca-test-runner-cutoff-missed'];
+  assert.match(AlarmDescription, /RUNBOOK/);
+  assert.deepEqual(alarm, {
+    AlarmName: 'lca-test-runner-cutoff-missed',
+    EvaluationPeriods: 15,
+    Threshold: 1,
+    ComparisonOperator: 'LessThanThreshold',
+    TreatMissingData: 'breaching',
+    AlarmActions: [{ Ref: topic.id }],
+  });
+  const [math, source] = [Metrics.find((m) => m.Expression), Metrics.find((m) => m.MetricStat)];
+  assert.equal(Metrics.length, 2);
+  assert.equal(math.Expression, 'FILL(results, 0)');
+  assert.equal(source.Id, 'results');
+  assert.equal(source.ReturnData, false);
+  assert.deepEqual(source.MetricStat, {
+    Metric: {
+      Namespace: 'LambdaCIActions',
+      MetricName: 'RunnerCutoffAtRisk',
+      Dimensions: [{ Name: 'env', Value: 'test' }],
+    },
+    Period: 3600,
+    Stat: 'SampleCount',
+  });
+});
+
+// ---- What the two synthesized alarms do over time ----
+// A model of CloudWatch's documented sliding evaluation, driven by the template's own numbers: each
+// minute it reads the last N periods plus some older ones, and only when fewer than N of those hold
+// data does TreatMissingData apply. Minutes throughout. A sample is { at, value, seen }, where
+// `seen` is when CloudWatch has it.
+const HOUR = 60;
+const OLDER_PERIODS = 2; // AWS does not publish the number; the results below hold for any.
+
+function inAlarm(alarm, samples, t) {
+  const stat = alarm.Metrics?.find((m) => m.MetricStat).MetricStat ?? {
+    Period: alarm.Period,
+    Stat: alarm.Statistic,
+  };
+  const fill = alarm.Metrics?.find((m) => m.Expression).Expression === 'FILL(results, 0)';
+  const n = alarm.EvaluationPeriods;
+  const period = stat.Period / 60;
+  let points = Array.from({ length: n + OLDER_PERIODS }, (_, i) => {
+    const values = samples
+      .filter((s) => (s.seen ?? s.at) <= t && s.at > t - (i + 1) * period && s.at <= t - i * period)
+      .map((s) => s.value);
+    if (!values.length) return undefined;
+    return stat.Stat === 'SampleCount' ? values.length : Math.max(...values);
+  });
+  if (fill && points.some((p) => p !== undefined)) points = points.map((p) => p ?? 0);
+  const real = points.filter((p) => p !== undefined).slice(0, n);
+  const breaching = real.filter((p) =>
+    alarm.ComparisonOperator === 'LessThanThreshold' ? p < alarm.Threshold : p > alarm.Threshold,
+  ).length;
+  const missing = alarm.TreatMissingData === 'breaching' ? n - real.length : 0;
+  return breaching + missing >= (alarm.DatapointsToAlarm ?? n);
+}
+
+const verdictAlarm = alarmsOf(on)['lca-test-runner-cutoff'];
+const missedAlarm = alarmsOf(on)['lca-test-runner-cutoff-missed'];
+/** Minutes in [from, to) at which the alarm is in ALARM. */
+const alarming = (alarm, samples, from, to) =>
+  Array.from({ length: to - from }, (_, i) => from + i).filter((t) => inAlarm(alarm, samples, t));
+const healthy = (...ats) => ats.map((at) => ({ at, value: 0 }));
+
+/** Latest a run can be recorded after its slot: both delivery limits, then the λ timeout. */
+const LATEST = (() => {
+  const rule = only(on, 'AWS::Events::Rule', (p) => p.Name === 'lca-test-runner-cutoff-schedule');
+  const invoke = only(on, 'AWS::Lambda::EventInvokeConfig', (p) => p.FunctionName.Ref === fn.id);
+  const seconds =
+    rule.props.Targets[0].RetryPolicy.MaximumEventAgeInSeconds +
+    invoke.props.MaximumEventAgeInSeconds +
+    fn.props.Timeout;
+  return seconds / 60;
+})();
+
+test('a run is delivered within about an hour of its slot or dropped', () => {
+  assert.equal(LATEST, 61);
+});
+
+test('healthy runs, however late, never trip either alarm', () => {
+  // Every other run as late as it can be, with metrics a further 90 minutes behind.
+  const samples = Array.from({ length: 10 }, (_, k) => {
+    const at = k * 12 * HOUR + (k % 2 ? LATEST : 0);
+    return { at, value: 0, seen: at + 90 };
+  });
+  for (const a of [verdictAlarm, missedAlarm]) {
+    assert.deepEqual(alarming(a, samples, 24 * HOUR, 108 * HOUR), [], a.AlarmName);
+  }
+});
+
+test('one missed run between two healthy ones alarms before the next is due, then recovers', () => {
+  const samples = healthy(0, 24 * HOUR, 36 * HOUR);
+  const hits = alarming(missedAlarm, samples, 1, 40 * HOUR);
+  assert.equal(hits[0], 15 * HOUR); // 3 h after the missed slot
+  assert.equal(hits.at(-1), 24 * HOUR - 1); // clears on the next result
+  assert.equal(hits.length, 9 * HOUR);
+  // Why it exists: the 24-hour alarm sees nothing wrong.
+  assert.deepEqual(alarming(verdictAlarm, samples, 1, 40 * HOUR), []);
+});
+
+test('late and duplicate healthy samples from the previous run do not hide the missed one', () => {
+  const samples = healthy(0, 0, 5, LATEST, 24 * HOUR);
+  const hits = alarming(missedAlarm, samples, 1, 24 * HOUR);
+  assert.equal(hits[0], LATEST + 15 * HOUR);
+  assert.ok(hits[0] < 24 * HOUR);
+});
+
+test('a result whose metric arrives hours late clears the missed-run alarm when it lands', () => {
+  const samples = [{ at: 0, value: 0 }, { at: 12 * HOUR, value: 0, seen: 17 * HOUR }];
+  const hits = alarming(missedAlarm, samples, 1, 24 * HOUR);
+  assert.deepEqual([hits[0], hits.at(-1)], [15 * HOUR, 17 * HOUR - 1]);
+});
+
+test('sustained silence keeps the missed-run alarm on, and so does never having run', () => {
+  assert.equal(alarming(missedAlarm, healthy(0), 15 * HOUR, 96 * HOUR).length, 81 * HOUR);
+  assert.equal(alarming(missedAlarm, [], 0, 24 * HOUR).length, 24 * HOUR);
+  assert.ok(inAlarm(verdictAlarm, [], 0));
+});
+
+test('a bad answer trips the verdict alarm for 24 hours despite a healthy duplicate', () => {
+  const samples = [{ at: 0, value: 1 }, ...healthy(1, 12 * HOUR, 24 * HOUR)];
+  const hits = alarming(verdictAlarm, samples, 0, 30 * HOUR);
+  assert.deepEqual([hits[0], hits.at(-1), hits.length], [0, 24 * HOUR - 1, 24 * HOUR]);
+  // It is an answer, so nothing was missed.
+  assert.deepEqual(alarming(missedAlarm, samples, 0, 30 * HOUR), []);
+});
+
 test('existing alarms are unchanged by the monitor, missing-data policy included', () => {
-  const { 'lca-test-runner-cutoff': _, ...rest } = alarmsOf(on);
+  const { 'lca-test-runner-cutoff': _, 'lca-test-runner-cutoff-missed': __, ...rest } = alarmsOf(on);
   assert.deepEqual(rest, alarmsOf(off));
   assert.ok(Object.keys(rest).length >= 10);
   for (const [name, a] of Object.entries(rest)) assert.equal(a.TreatMissingData, 'notBreaching', name);

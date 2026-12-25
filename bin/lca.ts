@@ -78,7 +78,7 @@ const tagPrefix = 'lca';
 //                                      drops the Bedrock grant — ADR-044)
 //   -c reportsModel=<bedrock-model-id> override the assistant's model (moves the IAM grant
 //                                      with it, so the two cannot disagree)
-//   -c runnerCutoffRepo=owner/repo     deploy the scheduled runner-cutoff check and its alarm
+//   -c runnerCutoffRepo=owner/repo     deploy the scheduled runner-cutoff check and its alarms
 //                                      (NONE without it; ADR-065). `.env.local` can hold it as
 //                                      LCA_RUNNER_CUTOFF_REPO so a later deploy keeps the check.
 const alarmEmail = app.node.tryGetContext('alarmEmail') as string | undefined;

@@ -129,6 +129,12 @@ async function githubJson<T>(
      * socket until the Lambda timeout.
      */
     signal?: AbortSignal;
+    /**
+     * The one status that counts as an answer. Anything else throws, and redirects are not
+     * followed: a moved repository must not be read in place of the one that was asked for.
+     * Without it, redirects are followed and only a status >= 400 throws.
+     */
+    expectStatus?: number;
   },
 ): Promise<{ status: number; body: T; link?: string }> {
   const clean = (text: string): string => redactLiterals(text, init.redactValues ?? []);
@@ -143,8 +149,12 @@ async function githubJson<T>(
     },
     body: init.body ? JSON.stringify(init.body) : undefined,
     ...(init.signal ? { signal: init.signal } : {}),
+    ...(init.expectStatus === undefined ? {} : { redirect: 'manual' as const }),
   });
   const text = await res.text();
+  if (init.expectStatus !== undefined && res.status !== init.expectStatus) {
+    throw new GithubApiError(path, res.status, `expected ${init.expectStatus}${requestIdOf(res)}`);
+  }
   let body: T;
   let parsed = true;
   try {
@@ -280,8 +290,9 @@ export class RunnerScheduleError extends Error {
  *
  * Mints its own token, scoped to that repository with `administration: read`. It neither reads nor
  * fills `tokenCache`: that cache is keyed by installation alone, so sharing it would hand this
- * caller an unrestricted token, or hand another caller this one. The body is returned unvalidated;
- * `evaluateCutoffs` decides what it means.
+ * caller an unrestricted token, or hand another caller this one. Every step accepts only its
+ * documented success status. The body is returned unvalidated; `evaluateCutoffs` decides what it
+ * means.
  */
 export async function getRunnerVersionSchedule(params: {
   appId: string;
@@ -319,6 +330,7 @@ export async function getRunnerVersionSchedule(params: {
       token: jwt,
       tokenType: 'Bearer',
       signal,
+      expectStatus: 200,
     }),
   );
   const installationId = installation.body?.id;
@@ -333,6 +345,7 @@ export async function getRunnerVersionSchedule(params: {
       tokenType: 'Bearer',
       body: { repositories: [repo], permissions: { administration: 'read' } },
       signal,
+      expectStatus: 201,
     }),
   );
   const token = minted.body?.token;
@@ -343,7 +356,7 @@ export async function getRunnerVersionSchedule(params: {
   const schedule = await step('schedule read', () =>
     githubJson<unknown>(
       `/repos/${owner}/${repo}/actions/runners/deprecations/${encodeURIComponent(params.version)}`,
-      { token, tokenType: 'token', signal },
+      { token, tokenType: 'token', signal, expectStatus: 200 },
     ),
   );
   return schedule.body;

@@ -735,6 +735,9 @@ export class ControlStack extends Stack {
         handler: 'handler',
         // Twice the handler's own 30 s budget, so a hang is reported before the λ is killed.
         timeout: Duration.seconds(60),
+        // With the rule's own limit below, a run is recorded within about 1 h of its slot or not
+        // at all. AWS defaults to 6 h here and 24 h there, late enough to stand in for the next run.
+        maxEventAge: Duration.minutes(30),
         memorySize: 256,
         logGroup: cutoffLogGroup,
         tracing,
@@ -758,12 +761,11 @@ export class ControlStack extends Stack {
           ],
         }),
       );
-      // Two runs per alarm window leaves 12 h of slack for late scheduling or metric ingestion.
       new events.Rule(this, 'RunnerCutoffSchedule', {
         ruleName: `lca-${envName}-runner-cutoff-schedule`,
         description: 'Checks the pinned runner agent against the GitHub cutoff dates (ADR-065)',
         schedule: events.Schedule.rate(Duration.hours(12)),
-        targets: [new targets.LambdaFunction(cutoff)],
+        targets: [new targets.LambdaFunction(cutoff, { maxEventAge: Duration.minutes(30) })],
       });
       alarm('RunnerCutoffAlarm', {
         name: `lca-${envName}-runner-cutoff`,
@@ -773,6 +775,31 @@ export class ControlStack extends Stack {
         // Maximum: a healthy sample in the same window must not hide a bad one.
         metric: customMetric(RUNNER_CUTOFF_METRIC, 'Maximum', Duration.days(1)),
         threshold: 0,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      });
+      // The alarm above cannot see one lost run: the healthy runs either side share its window, and
+      // CloudWatch re-uses older datapoints before it counts any as missing. This one is a deadline:
+      // 15 hours in a row without a result. That is one 12 h interval, 1 h of late delivery (see
+      // `maxEventAge`) and 2 h for metric ingestion, and it still fires before the next run is due.
+      // FILL makes each empty hour a real 0, so no older datapoint is re-used. It counts results of
+      // either value: a bad answer is the other alarm's business.
+      const deadlinePeriod = Duration.hours(1);
+      alarm('RunnerCutoffMissedAlarm', {
+        name: `lca-${envName}-runner-cutoff-missed`,
+        description:
+          'The scheduled runner agent check has recorded no result for 15 hours, so a run was ' +
+          'missed or crashed - see docs/RUNBOOK.md, "Runner agent cutoff"',
+        metric: new cloudwatch.MathExpression({
+          expression: 'FILL(results, 0)',
+          usingMetrics: {
+            results: customMetric(RUNNER_CUTOFF_METRIC, 'SampleCount', deadlinePeriod),
+          },
+          period: deadlinePeriod,
+        }),
+        threshold: 1,
+        comparison: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        evaluationPeriods: 15,
+        // FILL has nothing to fill when the metric has no data at all.
         treatMissingData: cloudwatch.TreatMissingData.BREACHING,
       });
     }

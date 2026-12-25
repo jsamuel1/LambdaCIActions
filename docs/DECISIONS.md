@@ -4657,15 +4657,24 @@ The scheduled check (v2):
   runs without a build. The synth reads the pin from every catalog Dockerfile and bakes it into the
   λ; a missing or divergent pin stops the synth.
 - **One configured repository, no default.** `-c runnerCutoffRepo=` or `LCA_RUNNER_CUTOFF_REPO` in an
-  `.env.local` that also names its environment. Unset deploys no λ and no alarm, and the
+  `.env.local` that also names its environment. Unset deploys no λ and no alarms, and the
   `RunnerCutoffMonitor` stack output reads `disabled`. A tenant's repository is never used.
 - **A narrow token.** The λ uses the App's existing `administration` permission to mint a token for
   that one repository with `administration: read`, and keeps it out of the shared token cache. Its
   role reads two SSM parameters and nothing else. The App manifest is unchanged.
 - **One 0/1 sample per attempt.** `RunnerCutoffAtRisk` is 0 for supported and 1 for near, expired or
-  unknown. The alarm takes the 24-hour `Maximum`, so a duplicate healthy run cannot hide a bad one.
-  It is the only alarm that treats missing data as breaching: this check runs on a clock, so silence
-  is a fault, where for the others it means an idle platform.
+  unknown. `lca-<env>-runner-cutoff` takes the 24-hour `Maximum`, so a duplicate healthy run cannot
+  hide a bad one.
+- **A second alarm for silence.** That window also hides a single missed run between two healthy ones,
+  and CloudWatch re-uses older datapoints before it counts any as missing. So
+  `lca-<env>-runner-cutoff-missed` is a deadline: it fires after 15 hours without a result of either
+  value. `FILL` turns each empty hour into a real 0, which leaves no gap for an old datapoint to
+  cover. Delivery of a scheduled run is capped at about an hour, so a late duplicate cannot stand in
+  for the next one. These two are the only alarms that treat missing data as breaching: this check
+  runs on a clock, so silence is a fault, where for the others it means an idle platform.
+- **Only the documented success status is an answer.** The λ's three GitHub calls refuse any other
+  status and do not follow redirects, so a renamed repository is `unknown` and not silently replaced
+  by the one it now points to. Other callers of the shared client are unchanged.
 - **Failure categories, not messages.** Logs carry our own step name and an HTTP status or category.
   Upstream error text and response values are dropped.
 
@@ -4678,6 +4687,8 @@ The scheduled check (v2):
   fault would take the check down with it.
 - _Alarm on the λ's `Errors` metric._ It does not see a disabled schedule, and it cannot tell a
   cutoff from a crash.
+- _One alarm for both questions._ A bad result must keep it on for a whole window, and a good result
+  must clear it at once. One threshold over one window cannot do both.
 - _Read the version from the live images._ The publisher does not record the agent version it baked,
   so there is nothing to compare, and the λ would need image access.
 - _Rebuild automatically on exit 1._ An image rebuild needs a drained fleet and an operator
@@ -4692,6 +4703,7 @@ The scheduled check (v2):
   proof, so the λ keeps watching the old version while images still carry it.
 - A Control deploy that omits the setting removes the check. The stack output and the runbook are the
   only guards against that.
-- One failed read, such as a GitHub outage during a run, alarms for about 24 hours. A check that has
-  stopped alarms later than that, because CloudWatch re-uses old datapoints before it counts data as
-  missing. The 21-day window absorbs both.
+- One failed read, such as a GitHub outage during a run, alarms for about 24 hours. A missed run
+  alarms 3 to 4 hours after it was due and clears on the next result. The 21-day window absorbs both.
+- A result recorded by hand restarts the 15-hour deadline, so one made less than 3 hours before a
+  scheduled run can hide that run being missed.

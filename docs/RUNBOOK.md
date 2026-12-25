@@ -122,9 +122,14 @@ A control-plane λ is throwing. Read its log group; the handlers log structured 
 
 ### `lca-<env>-runner-cutoff`
 **Means**: GitHub's cutoff for the pinned runner agent is within 21 days or has passed, or the
-scheduled check got no usable answer or stopped running. Jobs may still be fine today. Unlike the
-other alarms, this one also fires on missing data. Diagnosis and response:
+scheduled check got no usable answer. Jobs may still be fine today. Diagnosis and response:
 [Runner agent cutoff](#runner-agent-cutoff).
+
+### `lca-<env>-runner-cutoff-missed`
+**Means**: the scheduled runner agent check has recorded no result for 15 hours, so at least one run
+was missed or crashed. Nothing is known to be wrong with the runner agent, but nobody is watching it.
+Unlike most alarms here, both runner-cutoff alarms fire on missing data. Same
+[section](#runner-agent-cutoff).
 
 ## Common diagnoses
 
@@ -428,7 +433,7 @@ and apply the same rules (ADR-065). The deployment operator owns both.
 | Runs | `lca-<env>-runner-cutoff` λ, every 12 hours, only where configured (below) | by hand, from a workstation |
 | Version checked | the source pin at the last `LCA-Control-<env>` deploy | the pin in this checkout, or `--version <x.y.z>` |
 | Signs in as | the environment's GitHub App, with a token for one repo and `administration: read` | your `gh` login, which needs admin on the repo |
-| Tells you by | alarm `lca-<env>-runner-cutoff` → SNS topic `lca-<env>-alarms` | exit code |
+| Tells you by | alarms `lca-<env>-runner-cutoff` (bad answer) and `lca-<env>-runner-cutoff-missed` (no answer) → SNS topic `lca-<env>-alarms` | exit code |
 
 **Neither check looks inside an image.** Both read a source pin, and nothing records which agent an
 image was built with. Only a finished job proves what an image runs.
@@ -438,7 +443,7 @@ proven in dev ([drill](#prove-the-scheduled-check-dev)).
 
 ```bash
 npm run runner:freshness                        # the version pinned in microvm/Dockerfile.*
-npm run runner:freshness -- --version <x.y.z>    # a version some published images still carry
+npm run runner:freshness -- --version 2.335.1   # a version some published images still carry
 ```
 
 | exit | meaning | do |
@@ -450,13 +455,44 @@ npm run runner:freshness -- --version <x.y.z>    # a version some published imag
 Never run it from one of our own runners: they stop at the cutoff, and the check would stop with
 them.
 
+#### Point your shell at the environment
+
+The AWS CLI does not read `.env.local`. Left alone it uses your profile's default region, which may
+not be where this environment lives. Every AWS command in this section therefore goes through
+`lca_aws`, which names the profile and region each time.
+
+Use one `bash` shell, at the root of the checkout whose `.env.local` pins the environment. Edit the
+first two lines, then paste the rest as it is:
+
+```bash
+lca_env=dev
+lca_profile='your-aws-profile'
+```
+```bash
+pin() { sed -n "s/^$1=//p" .env.local; }
+lca_account=$(pin LCA_DEPLOY_ACCOUNT)
+lca_region=$(pin LCA_DEPLOY_REGION)
+lca_aws() { aws --profile "$lca_profile" --region "$lca_region" "$@"; }
+on_target() {
+  if [ -n "$lca_account" ] && [ -n "$lca_region" ] && [ "$(pin LCA_DEPLOY_ENV)" = "$lca_env" ] &&
+     [ "$(lca_aws sts get-caller-identity --query Account --output text)" = "$lca_account" ]
+  then echo "on target: $lca_env, account $lca_account, region $lca_region"
+  else echo "NOT ON TARGET: check .env.local, lca_env, lca_profile and your sign-in" >&2; return 1
+  fi
+}
+on_target
+```
+
+Go on only if it prints `on target`. `on_target && …` below repeats the check before anything that
+writes, and runs nothing if it fails. Pin values must be unquoted.
+
 #### Turn the scheduled check on
 
 It is **off unless a repository is configured**. An environment without one has no λ, no schedule
-and no alarm, so its silence says nothing about the runner agent. Check which you have:
+and no alarms, so its silence says nothing about the runner agent. Check which you have:
 
 ```bash
-aws cloudformation describe-stacks --stack-name LCA-Control-<env> \
+lca_aws cloudformation describe-stacks --stack-name "LCA-Control-$lca_env" \
   --query "Stacks[0].Outputs[?OutputKey=='RunnerCutoffMonitor'].OutputValue" --output text
 # the repository it reads through, or "disabled" (empty: deployed before this check existed)
 ```
@@ -470,56 +506,76 @@ LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions     # dev's target; other enviro
 ```
 
 `-c runnerCutoffRepo=owner/repo` does the same for one deploy and wins over the file. Prefer the
-file: **a later Control deploy without the setting deletes the check and its alarm.** A malformed or
+file: **a later Control deploy without the setting deletes the check and its alarms.** A malformed or
 empty value, or Dockerfile pins that are missing or disagree, stop the synth. CI never deploys this
 stack.
 
-#### When `lca-<env>-runner-cutoff` fires
+#### When a runner-cutoff alarm fires
 
 Read the last results. This separates the cases:
 
 ```bash
-aws logs filter-log-events --log-group-name /aws/lambda/lca-<env>-runner-cutoff \
+lca_aws logs filter-log-events --log-group-name "/aws/lambda/lca-$lca_env-runner-cutoff" \
   --filter-pattern '"runner cutoff check"' \
   --start-time $(( ($(date +%s) - 3 * 86400) * 1000 )) --query 'events[].message' --output text
 ```
 
-| `status` in the newest record | meaning | do |
+For `lca-<env>-runner-cutoff`, go by the newest record:
+
+| `status` | meaning | do |
 |---|---|---|
 | `near`, `expired` | GitHub gave a date, shown in `reason` | [move to a new version](#move-to-a-new-runner-version) |
 | `unknown` | the check ran but got no usable answer; `reason` names the step | fix that step, below. Until then, run the manual check |
-| `supported`, but still in alarm | an earlier bad result is still inside the 24-hour window | read the earlier record; it clears by itself |
-| no record in the last 24 hours | the check did not run, or crashed | check that the rule `lca-<env>-runner-cutoff-schedule` is enabled, then read the rest of the log group |
+| `supported` | an earlier bad result is still inside the 24-hour window | read the earlier record; it clears by itself |
+| no record | the check has been silent for a day or more | as for `-missed`, next |
+
+For `lca-<env>-runner-cutoff-missed`, a run left no record. Run the manual check now, then find out
+why:
+
+- Is the rule `lca-<env>-runner-cutoff-schedule` enabled?
+- What does the rest of the log group say around the missing time: a crash, a timeout, or nothing?
+
+It clears on the next recorded result, good or bad.
 
 | `reason` for `unknown` | look at |
 |---|---|
 | `app credentials: …` | `/lca/<env>/github/app-id` and `app-pem` in SSM |
-| `installation lookup: HTTP 404` | the App is not installed on the configured repository, or the repository was renamed |
+| `installation lookup: HTTP 404` | the App is not installed on the configured repository |
+| `HTTP 301`, `302`, `307` | the configured repository was renamed or moved. The check does not follow it; set the new `owner/repo` and redeploy |
 | `token mint: HTTP 4xx` | the App is installed but lacks `administration` on that repository |
 | `schedule read: HTTP 4xx` | the version is not one GitHub knows, or access was refused; compare with the manual check |
 | `HTTP 5xx`, `invalid JSON`, `request failed`, `timed out` | usually GitHub or the network; wait for the next run |
 | `… is missing`, `… is not a valid timestamp`, `response is not …` | GitHub's response changed; compare with the manual check and update `src/shared/runner-cutoff.ts` |
 
-**Timing.** The alarm takes the worst result in a rolling 24 hours, which holds two runs.
+**Timing.** A run is due every 12 hours. If it cannot start within about an hour, it is dropped.
+
+`lca-<env>-runner-cutoff` takes the worst result in a rolling 24 hours:
 
 - A bad result alarms within a few minutes of the run.
 - It returns to `OK` about 24 hours after the *last* bad result, once a healthy run is in the window.
-- If the check stops, the alarm fires, but not before 24 hours after the last result, and possibly
-  days later. CloudWatch re-uses the last real datapoint for longer than one window before it counts
-  data as missing, and does not say for how long
-  ([missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html)).
-  The 21-day warning allows for that.
+- It cannot see a single missed run, because the healthy runs on either side share its window.
+
+`lca-<env>-runner-cutoff-missed` fires when 15 hours pass without a result:
+
+- One missed run is enough. The alarm comes 3 to 4 hours after the run was due, and before the next.
+- The 15 hours are one 12-hour interval, up to 1 hour of late start, and 2 hours for a slow metric.
+- A result recorded by hand restarts the 15 hours. Invoking the λ less than 3 hours before a
+  scheduled run can therefore hide that run being missed.
+- It returns to `OK` within a few minutes of the next result.
 
 #### Move to a new runner version
 
 The scheduled check keeps watching the old version until step 5, which is what you want while any
 image still carries it.
 
-1. Record what is live. For each catalog flavor:
+1. Record what is live, for every catalog flavor:
    ```bash
-   arn=$(aws ssm get-parameter --name /lca/<env>/config/image-arn-<flavor> --query Parameter.Value --output text)
-   aws lambda-microvms get-microvm-image --image-identifier "$arn" \
-     --query '[name,latestActiveImageVersion,updatedAt]' --output text
+   for flavor in $(node -p "require('./microvm/flavors.json').flavors.map(f => f.name).join(' ')"); do
+     arn=$(lca_aws ssm get-parameter --name "/lca/$lca_env/config/image-arn-$flavor" \
+       --query Parameter.Value --output text)
+     lca_aws lambda-microvms get-microvm-image --image-identifier "$arn" \
+       --query '[name,latestActiveImageVersion,updatedAt]' --output text
+   done
    ```
 2. Set `RUNNER_VERSION` to the current
    [`actions/runner` release](https://github.com/actions/runner/releases) in every
@@ -539,15 +595,33 @@ no image carries it.
 #### Prove the scheduled check (dev)
 
 The operator runs this once, after the first deploy. It changes no image and needs no production
-deploy. Deploy from a workstation whose `.env.local` pins the dev account, `LCA_DEPLOY_REGION`,
-`LCA_DEPLOY_ENV=dev` and `LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions` (ADR-018/ADR-047):
+deploy. It needs a workstation whose `.env.local` pins the dev account and `LCA_DEPLOY_REGION`, with
+`LCA_DEPLOY_ENV=dev` and `LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions` (ADR-018/ADR-047).
+
+First [point your shell at dev](#point-your-shell-at-the-environment), and set the address that
+should get the alarms:
 
 ```bash
-aws sts get-caller-identity --query Account --output text    # must equal LCA_DEPLOY_ACCOUNT
-npm ci && npm run build && npm run build:web
-npx cdk diff   LCA-Control-dev --exclusively -c env=dev -c alarmEmail=<you@example.com>
-npx cdk deploy LCA-Control-dev --exclusively -c env=dev -c alarmEmail=<you@example.com>
+alarm_email='you@example.com'
 ```
+
+**0. Deploy.** Read the diff before you run the second block. Its `RunnerCutoffMonitor` output must be
+`jsamuel1/LambdaCIActions`.
+
+```bash
+npm ci && npm run build && npm run build:web && on_target &&
+  npx cdk diff LCA-Control-dev --exclusively --profile "$lca_profile" \
+    -c env=dev -c alarmEmail="$alarm_email"
+```
+```bash
+on_target &&
+  npx cdk deploy LCA-Control-dev --exclusively --profile "$lca_profile" \
+    -c env=dev -c alarmEmail="$alarm_email" &&
+  deployed_at=$(date +%s) && echo "deployed_at=$deployed_at"
+```
+
+Write down the `deployed_at=…` line. Only evidence from after it counts, and you need it again if you
+continue in a new shell. (In a new shell, repeat the setup above and then paste that line.)
 
 Repeat any other `-c` flags this environment is normally deployed with, such as `-c rewrite=true`;
 the diff shows what leaving one out would undo. That includes `alarmEmail`, on every later deploy.
@@ -556,44 +630,84 @@ the diff shows what leaving one out would undo. That includes `alarmEmail`, on e
 nothing.
 
 ```bash
-topic=$(aws cloudformation describe-stacks --stack-name LCA-Control-dev \
+topic=$(lca_aws cloudformation describe-stacks --stack-name LCA-Control-dev \
   --query "Stacks[0].Outputs[?OutputKey=='AlarmTopicArn'].OutputValue" --output text)
-aws sns list-subscriptions-by-topic --topic-arn "$topic" --query 'Subscriptions[].[Endpoint,SubscriptionArn]'
-# expect: your address with an ARN, not "PendingConfirmation"
+lca_aws sns list-subscriptions-by-topic --topic-arn "$topic" \
+  --query 'Subscriptions[].[Endpoint,SubscriptionArn]' --output text
 ```
 
-**2. Scheduled healthy run (real evidence).** Wait for the schedule, up to 12 hours. The alarm starts
-in `ALARM` because it has no data yet; that is expected.
+Expect your address with an ARN, not `PendingConfirmation`.
+
+**2. Scheduled healthy run (real evidence).** Wait for the schedule, up to 12 hours; do not invoke the
+λ by hand. On a first deploy both alarms start in `ALARM`, because there is no result yet.
 
 ```bash
-aws logs filter-log-events --log-group-name /aws/lambda/lca-dev-runner-cutoff \
-  --filter-pattern '"runner cutoff check"' --query 'events[].message' --output text
-# expect: "status":"supported", "runnerVersion":"<the pin>", "RunnerCutoffAtRisk":0
-aws cloudwatch get-metric-statistics --namespace LambdaCIActions --metric-name RunnerCutoffAtRisk \
-  --dimensions Name=env,Value=dev --statistics Maximum --period 3600 \
-  --start-time "$(date -u -d '-24 hours' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)"
-# expect: a datapoint with Maximum 0.0
-aws cloudwatch describe-alarms --alarm-names lca-dev-runner-cutoff --query 'MetricAlarms[0].StateValue'
-# expect: "OK"
+lca_aws logs filter-log-events --log-group-name /aws/lambda/lca-dev-runner-cutoff \
+  --filter-pattern '"runner cutoff check"' --start-time "${deployed_at:?}000" \
+  --query 'events[].[timestamp,message]' --output text
 ```
 
-**3. Notification (synthetic evidence).** Only from `OK`. This writes one false bad sample to the dev
-metric. It proves the alarm and the email, not the λ; label it synthetic wherever you record it.
+Expect a record with `"status":"supported"`, `"runnerVersion"` equal to the pin and
+`"RunnerCutoffAtRisk":0`. No output means no run since the deploy: keep waiting. Then copy the number
+at the start of that record and look up its datapoint and the alarms:
 
 ```bash
-date -u +%FT%TZ    # note it: recovery is timed from here
-aws cloudwatch put-metric-data --namespace LambdaCIActions --metric-name RunnerCutoffAtRisk \
-  --dimensions env=dev --unit Count --value 1
-aws cloudwatch describe-alarm-history --alarm-name lca-dev-runner-cutoff --max-records 10 \
+run_ms=1234567890123
+```
+```bash
+lca_aws cloudwatch get-metric-statistics --namespace LambdaCIActions \
+  --metric-name RunnerCutoffAtRisk --dimensions Name=env,Value=dev --statistics Maximum --period 60 \
+  --start-time "$(( run_ms / 60000 * 60 - 60 ))" --end-time "$(( run_ms / 60000 * 60 + 120 ))"
+lca_aws cloudwatch describe-alarms \
+  --alarm-names lca-dev-runner-cutoff lca-dev-runner-cutoff-missed \
+  --query 'MetricAlarms[].[AlarmName,StateValue,StateUpdatedTimestamp]' --output text
+```
+
+Expect one datapoint with `Maximum` 0.0, and both alarms `OK`. On a first deploy both state times are
+after the run. On a redeploy, an alarm that never left `OK` keeps its old time, so the record and the
+datapoint are the proof.
+
+**3. Notification (synthetic evidence).** Get approval first: this sends a real alarm. It writes one
+false bad sample to the dev metric. That proves the alarm and the email, not the λ, so label it
+synthetic wherever you record it. The block re-checks the target and that the alarm is `OK`, and
+writes nothing otherwise.
+
+```bash
+unset injected_at
+on_target &&
+  [ "$(lca_aws cloudwatch describe-alarms --alarm-names lca-dev-runner-cutoff \
+        --query 'MetricAlarms[0].StateValue' --output text)" = OK ] &&
+  now=$(date +%s) &&
+  lca_aws cloudwatch put-metric-data --namespace LambdaCIActions \
+    --metric-name RunnerCutoffAtRisk --dimensions env=dev --unit Count --value 1 --timestamp "$now" &&
+  injected_at=$now && echo "injected_at=$injected_at" || echo "nothing was written" >&2
+```
+
+Write down the `injected_at=…` line. This lists only what happened after it:
+
+```bash
+lca_aws cloudwatch describe-alarm-history --alarm-name lca-dev-runner-cutoff \
+  --start-date "${injected_at:?}" --scan-by TimestampAscending \
   --query 'AlarmHistoryItems[].[Timestamp,HistoryItemType,HistorySummary]' --output text
-# expect within a few minutes: "Alarm updated from OK to ALARM", then "Successfully executed action"
-# expect in your inbox: an email with the subject ALARM: "lca-dev-runner-cutoff"
 ```
 
-**4. Recovery (real evidence).** Do nothing. About 24 hours after the synthetic sample, with healthy
-scheduled runs since, the same history command shows `Alarm updated from ALARM to OK`.
+Expect within a few minutes `Alarm updated from OK to ALARM`, then `Successfully executed action`, and
+in your inbox an email with the subject `ALARM: "lca-dev-runner-cutoff"` and a later time.
+`lca-dev-runner-cutoff-missed` stays `OK`. The sample counts as a result there, so a run missed in the
+next 15 hours would be reported late.
 
-When all four hold, record them and stop the weekly manual run for dev. Keep the command for image
+**4. Recovery (real evidence).** Do nothing. About 24 hours after `injected_at`, the history command
+above also shows `Alarm updated from ALARM to OK`. Confirm that real runs caused it:
+
+```bash
+lca_aws logs filter-log-events --log-group-name /aws/lambda/lca-dev-runner-cutoff \
+  --filter-pattern '"runner cutoff check"' --start-time "${injected_at:?}000" \
+  --query 'events[].[timestamp,message]' --output text
+```
+
+Expect `"status":"supported"` in every record since the injection.
+
+When all of this holds, record it and stop the weekly manual run for dev. Keep the command for image
 rollouts and for any environment whose scheduled check is off or `unknown`.
 
 ### A job that stays queued forever

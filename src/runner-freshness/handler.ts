@@ -10,7 +10,7 @@ import { getParam } from '../shared/ssm.js';
  *
  * One attempt emits one `RunnerCutoffAtRisk` sample: 0 for supported, 1 for near, expired or
  * unknown. A failed read is a verdict, so it emits 1 instead of throwing. If the attempt never
- * gets that far (crash, timeout, disabled schedule), the alarm treats the missing sample as bad.
+ * gets that far (crash, timeout, disabled schedule), the `-missed` alarm sees no sample arrive.
  *
  * The event is ignored: the repository and version come only from the deployed configuration.
  *

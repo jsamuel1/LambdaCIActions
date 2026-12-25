@@ -4,6 +4,8 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { SSMClient } from '@aws-sdk/client-ssm';
 
 const { createHandler } = await import('../dist/src/runner-freshness/handler.js');
@@ -135,7 +137,7 @@ const failures = [
   ['installation 404', { installation: json({ message: LEAK }, 404) }, 'installation lookup: HTTP 404'],
   ['installation without an id', { installation: json({ message: LEAK }) }, 'installation lookup: unusable response'],
   ['mint 422', { mint: json({ message: LEAK }, 422) }, 'token mint: HTTP 422'],
-  ['mint without a token', { mint: json({ note: LEAK }) }, 'token mint: unusable response'],
+  ['mint without a token', { mint: json({ note: LEAK }, 201) }, 'token mint: unusable response'],
   ['schedule 403', { schedule: json({ message: LEAK }, 403) }, 'schedule read: HTTP 403'],
   ['schedule 500', { schedule: json({ message: LEAK }, 500) }, 'schedule read: HTTP 500'],
   ['invalid JSON', { schedule: () => new Response(`<html>${LEAK}`) }, 'schedule read: invalid JSON (HTTP 200)'],
@@ -150,6 +152,51 @@ for (const [name, routes, reason] of failures) {
     assert.deepEqual(await run(routes), { status: 'unknown', reason, value: 1 });
   });
 }
+
+// The bodies here are exactly what success would carry, so only the status can refuse them.
+const good = {
+  installation: [{ id: 77 }, 200, 'installation lookup'],
+  mint: [{ token: TOKEN }, 201, 'token mint'],
+  schedule: [answer(null, null), 200, 'schedule read'],
+};
+for (const [step, [body, success, name]] of Object.entries(good)) {
+  test(`runner cutoff monitor: ${name} accepts only HTTP ${success}`, async () => {
+    for (const status of [200, 201, 202, 203, 206, 301, 302, 307, 308].filter((s) => s !== success)) {
+      lines = [];
+      requests = [];
+      assert.deepEqual(
+        await run({ [step]: json(body, status) }),
+        { status: 'unknown', reason: `${name}: HTTP ${status}`, value: 1 },
+      );
+      assert.equal(requests.at(-1).url, URLS[step], 'nothing is requested after the refusal');
+    }
+  });
+}
+
+test('runner cutoff monitor: a real redirect is not followed; other callers still follow', async () => {
+  const hits = [];
+  const server = createServer((req, res) => {
+    hits.push(req.url);
+    if (req.url === '/moved') return res.end(JSON.stringify({ id: 77, default_branch: 'main', login: 'x' }));
+    res.writeHead(301, { location: '/moved' });
+    res.end(JSON.stringify({ id: 77 }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    // Real fetch, so this exercises its redirect handling and not a stub's.
+    globalThis.fetch = (url, init) =>
+      saved.fetch(String(url).replace(API, `http://127.0.0.1:${server.address().port}`), init);
+    const r = await createHandler({ now: () => NOW })();
+    assert.deepEqual([r.status, r.reason], ['unknown', 'installation lookup: HTTP 301']);
+    assert.deepEqual(hits, ['/repos/acme/ci/installation']);
+
+    assert.equal((await gh.getOauthUser('user-token')).login, 'x');
+    assert.deepEqual(hits.slice(1), ['/user', '/moved']);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
 
 test('runner cutoff monitor: unreadable or unusable credentials → unknown, no GitHub call', async () => {
   params['/lca/test/github/app-pem'] = new Error(LEAK);
@@ -228,7 +275,7 @@ test('runner cutoff auth: the scoped token and the shared installation token nev
   globalThis.fetch = async (url, init) => {
     if (String(url).endsWith('/access_tokens')) {
       mints.push(init.body);
-      return json({ token: init.body ? TOKEN : 'ghs_full', expires_at: new Date(Date.now() + 3.6e6) })();
+      return json({ token: init.body ? TOKEN : 'ghs_full', expires_at: new Date(Date.now() + 3.6e6) }, 201)();
     }
     return json(String(url).endsWith('/installation') ? { id: 77 } : answer(null, null))();
   };
