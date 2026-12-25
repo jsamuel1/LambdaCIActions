@@ -27,18 +27,39 @@ export interface CutoffVerdict {
 }
 
 /**
- * A Dockerfile's pin. Every mention of RUNNER_VERSION that is not a `$RUNNER_VERSION` expansion
- * counts as a declaration (a second ARG, an ENV, a shell assignment). Which one a build would use
- * depends on stage and order, so more than one is refused, even when the values agree.
+ * A Dockerfile's pin, read only from the one layout where a line of text has to be the build-stage
+ * ARG: `ARG RUNNER_VERSION=x.y.z` is the first instruction after the file's only FROM. No RUN, COPY
+ * or heredoc can have started by then, so the line cannot be part of one.
+ *
+ * Anything else is refused, not interpreted. The rest of the file is searched as text, so a line
+ * that only looks like another FROM or another declaration (in a heredoc, say) is refused too.
  */
 function dockerfilePin(text: string): string {
-  const instructions = text.replace(/^\s*#.*$/gm, '');
-  const declared = instructions.match(/(?<![\w$]|\$\{)RUNNER_VERSION\b/g)?.length ?? 0;
+  // Docker drops comment and blank lines, including those between continued lines.
+  const lines = text.split('\n').filter((line) => !/^[ \t]*(?:#|\r?$)/.test(line));
+  const joined = lines.join('\n').replace(/\\[ \t\r]*\n/g, '');
+  // Every mention that is not a `$RUNNER_VERSION` expansion: a second ARG, an ENV, a shell assignment.
+  const declared = joined.match(/(?<![\w$]|\$\{)RUNNER_VERSION\b/g)?.length ?? 0;
+  if (declared === 0) return 'missing';
   if (declared > 1) return `ambiguous(${declared} declarations)`;
-  return /^ARG RUNNER_VERSION=(\d+\.\d+\.\d+)\s*$/m.exec(instructions)?.[1] ?? 'missing';
+
+  // `escape` changes what continues a line; another `syntax` can change the whole language.
+  const directives = text.match(/^[ \t]*#[ \t]*(?:escape|syntax)[ \t]*=.*$/gim) ?? [];
+  if (directives.some((d) => d.trim() !== '# syntax=docker/dockerfile:1')) {
+    return 'unsupported(parser directive)';
+  }
+  const [from = '', arg = '', ...rest] = lines;
+  const pin = /^ARG RUNNER_VERSION=(\d+\.\d+\.\d+)[ \t]*$/.exec(arg)?.[1];
+  if (!pin || !/^FROM [^\\]+$/.test(from)) return 'unsupported(not first after FROM)';
+  // An ARG ends with its stage. Search both forms: a FROM can be split over a continuation, and
+  // joining can hide one (a doubled backslash does not continue the line).
+  if ([rest.join('\n'), joined.slice(from.length)].some((t) => /^\s*FROM\s/im.test(t))) {
+    return 'unsupported(second FROM)';
+  }
+  return pin;
 }
 
-/** The one version every catalog Dockerfile pins, once each; throws on anything else. */
+/** The one version every catalog Dockerfile pins in the supported layout; throws on anything else. */
 export function readPinnedRunnerVersion(microvmDir: string): string {
   const { flavors } = JSON.parse(
     fs.readFileSync(path.join(microvmDir, 'flavors.json'), 'utf8'),
@@ -49,7 +70,10 @@ export function readPinnedRunnerVersion(microvmDir: string): string {
   const distinct = [...new Set(pins)];
   if (distinct.length !== 1 || !/^\d/.test(distinct[0])) {
     const detail = flavors.map((f, i) => `${f.name}=${pins[i]}`).join(' ');
-    throw new Error(`catalog Dockerfiles do not share one RUNNER_VERSION pin: ${detail}`);
+    throw new Error(
+      `catalog Dockerfiles do not share one RUNNER_VERSION pin: ${detail}. Each needs ` +
+        '"ARG RUNNER_VERSION=x.y.z" once, as the first instruction after its only FROM',
+    );
   }
   return distinct[0];
 }

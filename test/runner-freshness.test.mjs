@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkFreshness, pinnedRunnerVersion } from '../scripts/runner-freshness.mjs';
+import { REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/runner-freshness.mjs', import.meta.url));
 const V = '2.339.1';
@@ -71,41 +72,26 @@ test('runner freshness: a failed read is unknown, not supported', () => {
   assert.match(r.reason, /HTTP 403/);
 });
 
-/** Second declarations a Dockerfile could carry after `ARG RUNNER_VERSION=2.339.1`. */
-const DUPLICATE_PINS = [
-  'ARG RUNNER_VERSION=2.335.1',
-  'ARG RUNNER_VERSION=2.339.1',
-  '  arg RUNNER_VERSION="2.335.1"',
-  'ARG NODE_MAJOR=24 RUNNER_VERSION=2.335.1',
-  'ENV RUNNER_VERSION=2.335.1',
-  'ENV A=1 \\\n    RUNNER_VERSION=2.335.1',
-];
-
-test('runner freshness: divergent, missing or repeated catalog pins are refused', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-pins-'));
-  try {
-    const flavors = ['a', 'b'].map((name) => ({ name, dockerfile: `Dockerfile.${name}` }));
-    fs.writeFileSync(path.join(dir, 'flavors.json'), JSON.stringify({ flavors }));
-    fs.writeFileSync(path.join(dir, 'Dockerfile.a'), 'ARG RUNNER_VERSION=2.339.1\n');
-    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'ARG RUNNER_VERSION=2.335.1\n');
-    assert.throws(() => pinnedRunnerVersion(dir), /a=2\.339\.1 b=2\.335\.1/);
-    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'FROM scratch\n');
-    assert.throws(() => pinnedRunnerVersion(dir), /b=missing/);
-
-    // One file that declares it twice is ambiguous wherever and however the second one is written.
-    for (const second of DUPLICATE_PINS) {
-      fs.writeFileSync(path.join(dir, 'Dockerfile.b'), `ARG RUNNER_VERSION=2.339.1\n${second}\n`);
-      assert.throws(() => pinnedRunnerVersion(dir), /b=ambiguous\(2 declarations\)/, second);
+test('runner freshness: a pin that is not one plain build-stage ARG is refused', () => {
+  withPinCatalog((dir, write) => {
+    for (const [name, text, label] of REFUSED_PINS) {
+      write(text);
+      assert.throws(() => pinnedRunnerVersion(dir), label, name);
     }
-    // A comment or an expansion is not a declaration.
-    fs.writeFileSync(
-      path.join(dir, 'Dockerfile.b'),
-      '# ARG RUNNER_VERSION=2.335.1\nARG RUNNER_VERSION=2.339.1\nRUN echo ${RUNNER_VERSION} $RUNNER_VERSION\n',
+  });
+});
+
+test('runner freshness: the supported pin layout is read, as every catalog Dockerfile uses it', () => {
+  withPinCatalog((dir, write) => {
+    // Comments, blanks, expansions, continuations and heredocs after the pin do not affect it.
+    write(
+      '# syntax=docker/dockerfile:1\n# ARG RUNNER_VERSION=2.335.1\nFROM --platform=linux/arm64 ubuntu:26.04\n\n' +
+        '# the agent\nARG RUNNER_VERSION=2.339.1\nARG NODE_MAJOR=24\n' +
+        'RUN echo ${RUNNER_VERSION} \\\n  # note\n  $RUNNER_VERSION\nRUN <<EOF\necho hi\nEOF\n',
     );
     assert.equal(pinnedRunnerVersion(dir), '2.339.1');
-  } finally {
-    fs.rmSync(dir, { recursive: true });
-  }
+  });
+  assert.match(pinnedRunnerVersion(), /^\d+\.\d+\.\d+$/);
 });
 
 // The exit code is what a scheduler alerts on, so run the real CLI against a stub `gh`.

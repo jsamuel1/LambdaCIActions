@@ -13,6 +13,7 @@ import { ControlStack } from '../dist/lib/control-stack.js';
 import { DataStack } from '../dist/lib/data-stack.js';
 import { envConfig, resolveRunnerCutoffRepo } from '../dist/lib/env-config.js';
 import { pinnedRunnerVersion } from '../scripts/runner-freshness.mjs';
+import { REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = 'acme/ci';
@@ -276,24 +277,13 @@ test('a malformed target stops the synth', () => {
   }
 });
 
-test('a missing, divergent or repeated pin stops the synth', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-pins-'));
-  try {
-    const flavors = ['a', 'b'].map((name) => ({ name, dockerfile: `Dockerfile.${name}` }));
-    fs.writeFileSync(path.join(dir, 'flavors.json'), JSON.stringify({ flavors }));
-    fs.writeFileSync(path.join(dir, 'Dockerfile.a'), 'ARG RUNNER_VERSION=2.339.1\n');
-    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'ARG RUNNER_VERSION=2.335.1\n');
-    assert.throws(() => synth(REPO, { microvmDir: dir }), /a=2\.339\.1 b=2\.335\.1/);
-    fs.writeFileSync(path.join(dir, 'Dockerfile.b'), 'FROM scratch\n');
-    assert.throws(() => synth(REPO, { microvmDir: dir }), /b=missing/);
-    fs.writeFileSync(
-      path.join(dir, 'Dockerfile.b'),
-      'ARG RUNNER_VERSION=2.339.1\nARG RUNNER_VERSION=2.335.1\n',
-    );
-    assert.throws(() => synth(REPO, { microvmDir: dir }), /a=2\.339\.1 b=ambiguous/);
-  } finally {
-    fs.rmSync(dir, { recursive: true });
-  }
+test('a pin that is not one plain build-stage ARG stops the synth', () => {
+  withPinCatalog((dir, write) => {
+    for (const [name, text, label] of REFUSED_PINS) {
+      write(text);
+      assert.throws(() => synth(REPO, { microvmDir: dir }), label, name);
+    }
+  });
 });
 
 test('target precedence: context, then an env-bound .env.local, else none', () => {

@@ -450,7 +450,7 @@ npm run runner:freshness -- --version 2.335.1   # a version some published image
 |---|---|---|
 | 0 | supported: no cutoff scheduled, or it is more than 21 days away | nothing |
 | 1 | a registration or runtime cutoff has passed or is within 21 days | [move to a new version](#move-to-a-new-runner-version) |
-| 2 | unknown: no usable answer from GitHub, or a Dockerfile pin is missing, repeated or different | fix the read and re-run; this is not a pass |
+| 2 | unknown: no usable answer from GitHub, or a Dockerfile pin is missing, repeated, different or [not where it must be](#move-to-a-new-runner-version) | fix the read and re-run; this is not a pass |
 
 Never run it from one of our own runners: they stop at the cutoff, and the check would stop with
 them.
@@ -525,8 +525,9 @@ Keep comments on their own lines: after a value, a comment becomes part of the v
 
 `-c runnerCutoffRepo=owner/repo` does the same for one deploy and wins over the file. Prefer the
 file: **a later Control deploy without the setting deletes the check and its alarms.** A malformed or
-empty value stops the synth, and so does a Dockerfile pin that is missing, declared twice or different
-from the others. CI never deploys this stack.
+empty value stops the synth, and so does a Dockerfile pin that is missing, declared twice, different
+from the others or not in the [supported place](#move-to-a-new-runner-version). CI never deploys this
+stack.
 
 #### When a runner-cutoff alarm fires
 
@@ -599,7 +600,9 @@ image still carries it.
    ```
 2. Set `RUNNER_VERSION` to the current
    [`actions/runner` release](https://github.com/actions/runner/releases) in every
-   `microvm/Dockerfile.*`, check that `npm run runner:freshness` exits 0, and land it.
+   `microvm/Dockerfile.*`, check that `npm run runner:freshness` exits 0, and land it. Keep
+   `ARG RUNNER_VERSION=x.y.z` as the first instruction after the file's only `FROM`; the check and the
+   Control synth refuse a pin anywhere else.
 3. Rebuild every flavor as above and run `npm run flavors:reconcile -- --env <env>`. Confirm that
    each version from step 1 has changed.
 4. Run a real job on every catalog label and confirm in its log that it ran on the new agent
