@@ -1077,7 +1077,7 @@ export class ControlStack extends Stack {
       value: config.runnerCutoffRepo ?? 'disabled',
       description:
         'Repository the scheduled runner-cutoff check reads through; "disabled" means nothing is ' +
-        'checking. Enable with -c runnerCutoffRepo=owner/repo (ADR-065).',
+        `checking. Enable with -c runnerCutoffRepo:${envName}=owner/repo (ADR-065).`,
     });
     new CfnOutput(this, 'ReaperFunctionName', { value: reaper.functionName });
     new CfnOutput(this, 'HookBrokerFunctionName', { value: hookBroker.functionName });

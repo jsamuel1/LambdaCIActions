@@ -126,7 +126,7 @@ test('the .env.local activation block works as pasted', () => {
   const { LCA_DEPLOY_ENV: _, ...rest } = DEV;
   const file = parseEnvFile(envFile(rest) + sample);
   assert.equal(validateTarget(file, { env: 'dev' }).env, 'dev');
-  assert.deepEqual(parseCutoffRepo(resolveRunnerCutoffRepo(undefined, file)), {
+  assert.deepEqual(parseCutoffRepo(resolveRunnerCutoffRepo('dev', () => undefined, file)), {
     owner: 'jsamuel1',
     repo: 'LambdaCIActions',
   });

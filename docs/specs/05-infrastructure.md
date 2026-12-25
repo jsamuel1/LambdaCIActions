@@ -277,8 +277,8 @@ template, so re-widening the role fails the build.
   oldest message** — the only signal that catches "Provision stopped consuming", which produces
   no error metric anywhere. All of these treat missing data as *not breaching* so an idle platform
   never pages. The exceptions are `lca-<env>-runner-cutoff` (bad answer) and
-  `lca-<env>-runner-cutoff-missed` (no result for 15 hours), present only where `runnerCutoffRepo` is
-  configured: they read a scheduled check, so missing data is *breaching* (ADR-065). Subscribe a recipient with `-c alarmEmail=…` (unsubscribed by default: an alarm topic
+  `lca-<env>-runner-cutoff-missed` (no result for 15 hours), present only where
+  `runnerCutoffRepo:<env>` or `LCA_RUNNER_CUTOFF_REPO` is configured: they read a scheduled check, so missing data is *breaching* (ADR-065). Subscribe a recipient with `-c alarmEmail=…` (unsubscribed by default: an alarm topic
   with no subscriber is a silent alarm, but a committed address would be wrong for every other
   deployment).
 - **Tracing**: X-Ray **active tracing on the Lambdas** on the hot path (per-env, ADR-033:

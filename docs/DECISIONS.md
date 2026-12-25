@@ -4662,8 +4662,10 @@ The scheduled check (v2):
   Any other place, a second `FROM`, an `escape` directive or a `syntax` other than
   `docker/dockerfile:1` is refused, even where Docker would accept it. LF and CRLF checkouts
   read the same.
-- **One configured repository, no default.** `-c runnerCutoffRepo=` or `LCA_RUNNER_CUTOFF_REPO` in an
-  `.env.local` that also names its environment. Unset deploys no λ and no alarms, and the
+- **One configured repository per environment, no default.** `-c runnerCutoffRepo:<env>=`, or
+  `LCA_RUNNER_CUTOFF_REPO` in an `.env.local` that also names its environment. CDK context can be
+  saved in `cdk.json`, where it applies to every environment, so the key names the one it is for: a
+  target saved for dev is unset in prod, and a key that names none stops the synth. Unset deploys no λ and no alarms, and the
   `RunnerCutoffMonitor` stack output reads `disabled`. A tenant's repository is never used.
 - **A narrow token.** The λ uses the App's existing `administration` permission to mint a token for
   that one repository with `administration: read`, and keeps it out of the shared token cache. Its

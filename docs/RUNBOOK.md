@@ -523,9 +523,12 @@ LCA_RUNNER_CUTOFF_REPO=jsamuel1/LambdaCIActions
 
 Keep comments on their own lines: after a value, a comment becomes part of the value.
 
-`-c runnerCutoffRepo=owner/repo` does the same for one deploy and wins over the file. Prefer the
-file: **a later Control deploy without the setting deletes the check and its alarms.** A malformed or
-empty value stops the synth, and so does a Dockerfile pin that is missing, declared twice, different
+`-c runnerCutoffRepo:<env>=owner/repo` does the same for one deploy of that environment and wins over
+the file. Other environments ignore it, even when it is saved in `cdk.json`; the key without an
+environment stops the synth. A personal environment such as `jsam-dev` has to use the flag, because
+`LCA_DEPLOY_ENV` takes only `dev` or `prod`. Otherwise prefer the file: **a later Control deploy
+without the setting deletes the check and its alarms.** A malformed or empty value stops the synth,
+and so does a Dockerfile pin that is missing, declared twice, different
 from the others or not in the [supported place](#move-to-a-new-runner-version). CI never deploys this
 stack.
 

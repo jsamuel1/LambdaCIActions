@@ -299,46 +299,81 @@ test('the supported pin layout is baked into the λ, whatever the line endings',
   });
 });
 
-test('target precedence: context, then an env-bound .env.local, else none', () => {
+test('target precedence: context, then .env.local, each only for the environment it names', () => {
   const file = { LCA_DEPLOY_ENV: 'dev', LCA_RUNNER_CUTOFF_REPO: 'file/repo' };
-  assert.equal(resolveRunnerCutoffRepo('ctx/repo', file), 'ctx/repo');
-  assert.equal(resolveRunnerCutoffRepo(undefined, file), 'file/repo');
-  assert.equal(resolveRunnerCutoffRepo(undefined, { LCA_DEPLOY_ENV: 'dev' }), undefined);
-  assert.equal(resolveRunnerCutoffRepo(undefined, null), undefined);
+  const resolve = (context, envLocal, envName = 'dev') =>
+    resolveRunnerCutoffRepo(envName, (key) => context[key], envLocal);
+  const dev = (value) => ({ 'runnerCutoffRepo:dev': value });
+  assert.equal(resolve(dev('ctx/repo'), file), 'ctx/repo');
+  assert.equal(resolve({}, file), 'file/repo');
+  assert.equal(resolve({}, { LCA_DEPLOY_ENV: 'dev' }), undefined);
+  assert.equal(resolve({}, null), undefined);
+  assert.equal(resolve(dev('ctx/repo'), null, 'prod'), undefined);
   // An empty value is passed on, so ControlStack rejects it instead of dropping the monitor.
-  assert.equal(resolveRunnerCutoffRepo('', file), '');
+  assert.equal(resolve(dev(''), file), '');
   // A value of another JSON type is refused, neither converted nor skipped in favour of the file.
   for (const bad of NON_STRINGS) {
-    assert.throws(() => resolveRunnerCutoffRepo(bad, file), /"owner\/repo"/, JSON.stringify(bad));
+    assert.throws(() => resolve(dev(bad), file), /"owner\/repo"/, JSON.stringify(bad));
   }
-  assert.throws(
-    () => resolveRunnerCutoffRepo(undefined, { LCA_RUNNER_CUTOFF_REPO: 'file/repo' }),
-    /LCA_DEPLOY_ENV/,
-  );
+  // A key that names no environment is refused, whatever else is set.
+  for (const value of [REPO, '', ...NON_STRINGS]) {
+    const context = { runnerCutoffRepo: value, ...dev('ctx/repo') };
+    assert.throws(() => resolve(context, file), /must name its environment/, JSON.stringify(value));
+  }
+  assert.throws(() => resolve({}, { LCA_RUNNER_CUTOFF_REPO: 'file/repo' }), /LCA_DEPLOY_ENV/);
+  assert.throws(() => resolve({}, file, 'prod'), /LCA_DEPLOY_ENV=dev/);
 });
 
-test('the real CDK app wires -c runnerCutoffRepo through to LCA-Control', () => {
+/** Runs the real app, credential-less and unpinned, with `context` as a saved cdk.json supplies it. */
+function runApp(context, check) {
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-synth-'));
   try {
-    const run = (context) => {
-      const env = {
-        ...process.env,
-        CDK_OUTDIR: out,
-        CDK_CONTEXT_JSON: JSON.stringify({ ...NO_BUNDLING, ...context }),
-      };
-      delete env.CDK_DEFAULT_ACCOUNT; // credential-less
-      return spawnSync(process.execPath, [path.join(ROOT, 'dist/bin/lca.js')], { encoding: 'utf8', env });
+    const env = {
+      ...process.env,
+      CDK_OUTDIR: out,
+      CDK_CONTEXT_JSON: JSON.stringify({ ...NO_BUNDLING, ...context }),
     };
-    const ok = run({ runnerCutoffRepo: REPO });
-    assert.equal(ok.status, 0, ok.stderr);
-    const template = JSON.parse(fs.readFileSync(path.join(out, 'LCA-Control-dev.template.json'), 'utf8'));
-    assert.equal(template.Outputs.RunnerCutoffMonitor.Value, REPO);
-    for (const bad of ['acme', ...NON_STRINGS]) {
-      const r = run({ runnerCutoffRepo: bad });
-      assert.notEqual(r.status, 0, JSON.stringify(bad));
-      assert.match(r.stderr, /"owner\/repo"/, JSON.stringify(bad));
-    }
+    delete env.CDK_DEFAULT_ACCOUNT;
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'dist/bin/lca.js')], { encoding: 'utf8', env });
+    check(r, (envName) =>
+      JSON.parse(fs.readFileSync(path.join(out, `LCA-Control-${envName}.template.json`), 'utf8')));
   } finally {
     fs.rmSync(out, { recursive: true });
+  }
+}
+
+test('the real CDK app: a saved dev target reaches dev and no other environment', () => {
+  const saved = { 'runnerCutoffRepo:dev': REPO };
+  runApp(saved, (r, control) => {
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(control('dev').Outputs.RunnerCutoffMonitor.Value, REPO);
+  });
+  for (const envName of ['prod', 'jsam-dev']) {
+    runApp({ ...saved, env: envName }, (r, control) => {
+      assert.equal(r.status, 0, r.stderr);
+      const template = control(envName);
+      assert.equal(template.Outputs.RunnerCutoffMonitor.Value, 'disabled');
+      assert.ok(!JSON.stringify(template.Resources).includes('runner-cutoff'), envName);
+      assert.ok(!JSON.stringify(template).includes(REPO), envName);
+    });
+  }
+  runApp({ ...saved, 'runnerCutoffRepo:prod': 'acme/prod-ci', env: 'prod' }, (r, control) => {
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(control('prod').Outputs.RunnerCutoffMonitor.Value, 'acme/prod-ci');
+  });
+});
+
+test('the real CDK app refuses a target with no environment, and a malformed one', () => {
+  for (const env of ['dev', 'prod']) {
+    runApp({ runnerCutoffRepo: REPO, env }, (r) => {
+      assert.notEqual(r.status, 0, env);
+      assert.match(r.stderr, new RegExp(`runnerCutoffRepo:${env}=owner/repo`));
+    });
+  }
+  for (const bad of ['acme', ...NON_STRINGS]) {
+    runApp({ 'runnerCutoffRepo:dev': bad }, (r) => {
+      assert.notEqual(r.status, 0, JSON.stringify(bad));
+      assert.match(r.stderr, /"owner\/repo"/, JSON.stringify(bad));
+    });
   }
 });
