@@ -1,4 +1,4 @@
-// Dockerfiles the runner pin reader must refuse (ADR-065). Both callers run this whole table: the
+// Dockerfiles the runner pin reader must refuse or accept (ADR-065). Both callers run both tables: the
 // CLI (runner-freshness.test.mjs) and the Control synth (runner-cutoff-infra.test.mjs).
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -7,8 +7,7 @@ import * as path from 'node:path';
 const FROM = 'FROM ubuntu:26.04\n';
 const PIN = 'ARG RUNNER_VERSION=2.339.1\n';
 
-/** [what it is, Dockerfile text, expected label]. Flavor `a` always carries a good 2.339.1 pin. */
-export const REFUSED_PINS = [
+const REFUSED = [
   ['no pin', FROM, /b=missing/],
   ['pin only in a comment', `${FROM}# ${PIN}`, /b=missing/],
   ['another version', `${FROM}ARG RUNNER_VERSION=2.335.1\n`, /a=2\.339\.1 b=2\.335\.1/],
@@ -44,6 +43,31 @@ export const REFUSED_PINS = [
     'ENV RUNNER_\\\nVERSION=2.335.1',
   ].map((second) => [`then ${second}`, `${FROM}${PIN}${second}\n`, /b=ambiguous\(2 declarations\)/]),
 ];
+
+/** One pin, plus the comments, expansions, continuations and heredocs that must not affect it. */
+const ACCEPTED =
+  '# syntax=docker/dockerfile:1\n# ARG RUNNER_VERSION=2.335.1\nFROM --platform=linux/arm64 ubuntu:26.04\n\n' +
+  `# the agent\n${PIN}ARG NODE_MAJOR=24\n` +
+  'RUN echo ${RUNNER_VERSION} \\\n  # note\n\n  $RUNNER_VERSION\nRUN <<EOF\necho hi\nEOF\n';
+
+export const crlf = (text) => text.replaceAll('\n', '\r\n');
+
+/** [what it is, Dockerfile text]. Both callers must read 2.339.1 from each. */
+export const ACCEPTED_PINS = [
+  ['LF', ACCEPTED],
+  ['CRLF', crlf(ACCEPTED)],
+  ['CRLF with a byte-order mark', `\uFEFF${crlf(ACCEPTED)}`],
+  ['CRLF, pin on an unterminated last line', `${crlf(FROM)}${PIN.trimEnd()}\r`],
+];
+
+/**
+ * [what it is, Dockerfile text, expected label]. Flavor `a` always carries a good 2.339.1 pin.
+ * Each case runs with both line endings, so reading CRLF cannot reopen one.
+ */
+export const REFUSED_PINS = REFUSED.flatMap(([name, text, label]) => [
+  [name, text, label],
+  [`${name} (CRLF)`, crlf(text), label],
+]);
 
 /** Calls `fn(dir, write)`, where `write(text)` sets flavor `b`'s Dockerfile in a two-flavor catalog. */
 export function withPinCatalog(fn) {

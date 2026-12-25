@@ -34,10 +34,12 @@ export interface CutoffVerdict {
  * Anything else is refused, not interpreted. The rest of the file is searched as text, so a line
  * that only looks like another FROM or another declaration (in a heredoc, say) is refused too.
  */
-function dockerfilePin(text: string): string {
+function dockerfilePin(source: string): string {
+  // As Docker does before parsing: drop a byte-order mark, and every CR that ends a line.
+  const text = source.replace(/^\uFEFF/, '').replace(/\r+(?=\n|$)/g, '');
   // Docker drops comment and blank lines, including those between continued lines.
-  const lines = text.split('\n').filter((line) => !/^[ \t]*(?:#|\r?$)/.test(line));
-  const joined = lines.join('\n').replace(/\\[ \t\r]*\n/g, '');
+  const lines = text.split('\n').filter((line) => !/^[ \t]*(?:#|$)/.test(line));
+  const joined = lines.join('\n').replace(/\\[ \t]*\n/g, '');
   // Every mention that is not a `$RUNNER_VERSION` expansion: a second ARG, an ENV, a shell assignment.
   const declared = joined.match(/(?<![\w$]|\$\{)RUNNER_VERSION\b/g)?.length ?? 0;
   if (declared === 0) return 'missing';

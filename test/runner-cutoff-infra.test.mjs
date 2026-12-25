@@ -13,10 +13,12 @@ import { ControlStack } from '../dist/lib/control-stack.js';
 import { DataStack } from '../dist/lib/data-stack.js';
 import { envConfig, resolveRunnerCutoffRepo } from '../dist/lib/env-config.js';
 import { pinnedRunnerVersion } from '../scripts/runner-freshness.mjs';
-import { REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
+import { ACCEPTED_PINS, REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = 'acme/ci';
+/** Context values that are not a string. `String()` turns the first into a valid-looking target. */
+const NON_STRINGS = [[REPO], { repo: REPO }, null, true, false, 0];
 const NO_BUNDLING = { 'aws:cdk:bundling-stacks': [] };
 
 function synth(runnerCutoffRepo, { envName = 'test', microvmDir } = {}) {
@@ -286,6 +288,17 @@ test('a pin that is not one plain build-stage ARG stops the synth', () => {
   });
 });
 
+test('the supported pin layout is baked into the λ, whatever the line endings', () => {
+  withPinCatalog((dir, write) => {
+    for (const [name, text] of ACCEPTED_PINS) {
+      write(text);
+      const { props } = only(synth(REPO, { microvmDir: dir }), 'AWS::Lambda::Function', (p) =>
+        p.FunctionName === 'lca-test-runner-cutoff');
+      assert.equal(props.Environment.Variables.RUNNER_PIN_VERSION, '2.339.1', name);
+    }
+  });
+});
+
 test('target precedence: context, then an env-bound .env.local, else none', () => {
   const file = { LCA_DEPLOY_ENV: 'dev', LCA_RUNNER_CUTOFF_REPO: 'file/repo' };
   assert.equal(resolveRunnerCutoffRepo('ctx/repo', file), 'ctx/repo');
@@ -294,6 +307,10 @@ test('target precedence: context, then an env-bound .env.local, else none', () =
   assert.equal(resolveRunnerCutoffRepo(undefined, null), undefined);
   // An empty value is passed on, so ControlStack rejects it instead of dropping the monitor.
   assert.equal(resolveRunnerCutoffRepo('', file), '');
+  // A value of another JSON type is refused, neither converted nor skipped in favour of the file.
+  for (const bad of NON_STRINGS) {
+    assert.throws(() => resolveRunnerCutoffRepo(bad, file), /"owner\/repo"/, JSON.stringify(bad));
+  }
   assert.throws(
     () => resolveRunnerCutoffRepo(undefined, { LCA_RUNNER_CUTOFF_REPO: 'file/repo' }),
     /LCA_DEPLOY_ENV/,
@@ -316,9 +333,11 @@ test('the real CDK app wires -c runnerCutoffRepo through to LCA-Control', () => 
     assert.equal(ok.status, 0, ok.stderr);
     const template = JSON.parse(fs.readFileSync(path.join(out, 'LCA-Control-dev.template.json'), 'utf8'));
     assert.equal(template.Outputs.RunnerCutoffMonitor.Value, REPO);
-    const bad = run({ runnerCutoffRepo: 'acme' });
-    assert.notEqual(bad.status, 0);
-    assert.match(bad.stderr, /exactly "owner\/repo"/);
+    for (const bad of ['acme', ...NON_STRINGS]) {
+      const r = run({ runnerCutoffRepo: bad });
+      assert.notEqual(r.status, 0, JSON.stringify(bad));
+      assert.match(r.stderr, /"owner\/repo"/, JSON.stringify(bad));
+    }
   } finally {
     fs.rmSync(out, { recursive: true });
   }

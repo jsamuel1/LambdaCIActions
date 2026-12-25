@@ -7,9 +7,10 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkFreshness, pinnedRunnerVersion } from '../scripts/runner-freshness.mjs';
-import { REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
+import { ACCEPTED_PINS, crlf, REFUSED_PINS, withPinCatalog } from './runner-pin-fixtures.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/runner-freshness.mjs', import.meta.url));
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const V = '2.339.1';
 const NOW = Date.parse('2026-12-24T00:00:00Z');
 const answer = (registration, runtime) => ({
@@ -81,17 +82,39 @@ test('runner freshness: a pin that is not one plain build-stage ARG is refused',
   });
 });
 
-test('runner freshness: the supported pin layout is read, as every catalog Dockerfile uses it', () => {
+test('runner freshness: the supported pin layout is read, whatever the line endings', () => {
   withPinCatalog((dir, write) => {
-    // Comments, blanks, expansions, continuations and heredocs after the pin do not affect it.
-    write(
-      '# syntax=docker/dockerfile:1\n# ARG RUNNER_VERSION=2.335.1\nFROM --platform=linux/arm64 ubuntu:26.04\n\n' +
-        '# the agent\nARG RUNNER_VERSION=2.339.1\nARG NODE_MAJOR=24\n' +
-        'RUN echo ${RUNNER_VERSION} \\\n  # note\n  $RUNNER_VERSION\nRUN <<EOF\necho hi\nEOF\n',
-    );
-    assert.equal(pinnedRunnerVersion(dir), '2.339.1');
+    for (const [name, text] of ACCEPTED_PINS) {
+      write(text);
+      assert.equal(pinnedRunnerVersion(dir), '2.339.1', name);
+    }
   });
   assert.match(pinnedRunnerVersion(), /^\d+\.\d+\.\d+$/);
+});
+
+test('runner freshness: the CLI finds its default pin in a CRLF checkout', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-crlf-'));
+  try {
+    const copy = (rel, edit = (t) => t) => {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), edit(fs.readFileSync(path.join(ROOT, rel), 'utf8')));
+    };
+    copy('scripts/runner-freshness.mjs');
+    copy('src/shared/runner-cutoff.ts');
+    copy('microvm/flavors.json', crlf);
+    const { flavors } = JSON.parse(fs.readFileSync(path.join(ROOT, 'microvm/flavors.json'), 'utf8'));
+    for (const f of flavors) copy(`microvm/${f.dockerfile}`, crlf);
+    const body = { ...answer(null, null), runner_version: pinnedRunnerVersion() };
+    fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/sh\necho '${JSON.stringify(body)}'\n`, { mode: 0o755 });
+    const r = spawnSync(process.execPath, [path.join(dir, 'scripts/runner-freshness.mjs')], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /SUPPORTED/);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
 });
 
 // The exit code is what a scheduler alerts on, so run the real CLI against a stub `gh`.

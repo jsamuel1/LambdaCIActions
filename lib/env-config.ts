@@ -158,8 +158,11 @@ export function envConfig(name: EnvName, overrides: EnvConfigOverrides = {}): En
 
 /**
  * The runner-cutoff target: `-c runnerCutoffRepo=` first, then `LCA_RUNNER_CUTOFF_REPO` in
- * `.env.local`, else undefined (no monitor). Returned as written; ControlStack rejects a malformed
- * or empty value, so an unexpanded shell variable cannot quietly remove the monitor.
+ * `.env.local`, else undefined (no monitor). A string is returned as written; ControlStack rejects a
+ * malformed or empty one, so an unexpanded shell variable cannot quietly remove the monitor.
+ *
+ * Context can also come from `cdk.json`, where it can be any JSON value. A non-string is refused, not
+ * converted: `String(["acme/ci"])` is a valid-looking target.
  *
  * The file setting counts only in a file that also sets `LCA_DEPLOY_ENV`. `validateTarget` then
  * refuses any other `-c env=`, so one environment's target cannot leak into another.
@@ -168,7 +171,14 @@ export function resolveRunnerCutoffRepo(
   context: unknown,
   envLocal: EnvLocal | null,
 ): string | undefined {
-  if (context !== undefined) return String(context);
+  if (context !== undefined) {
+    if (typeof context !== 'string') {
+      throw new Error(
+        `runnerCutoffRepo must be the string "owner/repo" (got ${JSON.stringify(context)})`,
+      );
+    }
+    return context;
+  }
   const fromFile = envLocal?.LCA_RUNNER_CUTOFF_REPO;
   if (fromFile !== undefined && !envLocal?.LCA_DEPLOY_ENV?.trim()) {
     throw new Error(

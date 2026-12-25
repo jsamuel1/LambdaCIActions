@@ -4660,7 +4660,8 @@ The scheduled check (v2):
   Dockerfile's only `FROM`, which every flavor already does. No `RUN`, `COPY` or heredoc can have
   started there, so the line has to be a build-stage `ARG` and the reader needs no Dockerfile parser.
   Any other place, a second `FROM`, an `escape` directive or a `syntax` other than
-  `docker/dockerfile:1` is refused, even where Docker would accept it.
+  `docker/dockerfile:1` is refused, even where Docker would accept it. LF and CRLF checkouts
+  read the same.
 - **One configured repository, no default.** `-c runnerCutoffRepo=` or `LCA_RUNNER_CUTOFF_REPO` in an
   `.env.local` that also names its environment. Unset deploys no λ and no alarms, and the
   `RunnerCutoffMonitor` stack output reads `disabled`. A tenant's repository is never used.
