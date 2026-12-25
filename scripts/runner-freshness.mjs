@@ -9,6 +9,8 @@
  * It checks the SOURCE pin. A published image can lag it (bumped, not rebuilt), so after a bump
  * pass the version the images still carry: `--version 2.335.1`.
  *
+ * The verdict rules are shared with the scheduled control-plane check (src/shared/runner-cutoff.ts).
+ *
  * Needs `gh` logged in as a repository admin (the endpoint requires admin access). Run it from a
  * host that is NOT one of our runners: when the pin expires, those runners stop taking jobs, and
  * a check scheduled on them stops with them.
@@ -26,70 +28,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// The .ts source, not dist/: Node strips the types, so this command needs no build.
+import {
+  DEFAULT_WARN_DAYS,
+  evaluateCutoffs,
+  readPinnedRunnerVersion,
+} from '../src/shared/runner-cutoff.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DAY_MS = 24 * 60 * 60 * 1000;
-/** Enough for several missed checks plus an operator image-rebuild window. */
-export const DEFAULT_WARN_DAYS = 21;
-const CUTOFF_FIELDS = ['registration_deprecates_at', 'runtime_deprecates_at'];
 const EXIT = { supported: 0, near: 1, expired: 1, unknown: 2 };
 
-/** The one version every catalog Dockerfile pins; throws if any is missing or they disagree. */
 export function pinnedRunnerVersion(microvmDir = path.join(REPO_ROOT, 'microvm')) {
-  const { flavors } = JSON.parse(fs.readFileSync(path.join(microvmDir, 'flavors.json'), 'utf8'));
-  const pins = flavors.map((f) => {
-    const text = fs.readFileSync(path.join(microvmDir, f.dockerfile), 'utf8');
-    return /^ARG RUNNER_VERSION=(\d+\.\d+\.\d+)\s*$/m.exec(text)?.[1] ?? 'missing';
-  });
-  const distinct = [...new Set(pins)];
-  if (distinct.length !== 1 || distinct[0] === 'missing') {
-    const detail = flavors.map((f, i) => `${f.name}=${pins[i]}`).join(' ');
-    throw new Error(`catalog Dockerfiles do not share one RUNNER_VERSION pin: ${detail}`);
-  }
-  return distinct[0];
-}
-
-/**
- * Epoch ms of a complete RFC 3339 timestamp (the API's `date-time`), else NaN. `Date.parse` alone
- * is too lenient: it accepts a bare year and rolls Feb 30 into March, so the date must round-trip.
- */
-function parseTimestamp(value) {
-  const m =
-    typeof value === 'string' &&
-    /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
-  if (!m) return NaN;
-  const wall = Date.parse(`${m[1]}Z`);
-  if (Number.isNaN(wall) || new Date(wall).toISOString().slice(0, 19) !== m[1]) return NaN;
-  return Date.parse(value);
-}
-
-/**
- * GitHub's answer → verdict. A `null` date is a real answer ("no date is currently scheduled").
- * A missing field, another version's schedule, or an invalid timestamp is no answer: `unknown`.
- */
-export function evaluateCutoffs({ version, body, now, warnDays = DEFAULT_WARN_DAYS }) {
-  const unknown = (reason) => ({ status: 'unknown', version, reason });
-  if (body === null || typeof body !== 'object') return unknown('response is not an object');
-  if (body.runner_version !== version) {
-    return unknown(`response is for runner_version ${JSON.stringify(body.runner_version)}`);
-  }
-  const cutoffs = [];
-  for (const field of CUTOFF_FIELDS) {
-    const value = body[field];
-    if (value === null) continue;
-    const at = parseTimestamp(value);
-    if (Number.isNaN(at)) return unknown(`${field} is ${JSON.stringify(value) ?? 'missing'}`);
-    cutoffs.push({ field, value, at });
-  }
-  if (cutoffs.length === 0) {
-    return { status: 'supported', version, reason: 'no registration or runtime cutoff scheduled' };
-  }
-  const first = cutoffs.sort((a, b) => a.at - b.at)[0];
-  const status =
-    first.at <= now ? 'expired' : first.at - now <= warnDays * DAY_MS ? 'near' : 'supported';
-  const days = Math.floor(Math.abs(first.at - now) / DAY_MS);
-  const when = first.at <= now ? `${days} day(s) ago` : `in ${days} day(s)`;
-  return { status, version, reason: `${first.field} ${first.value} (${when})` };
+  return readPinnedRunnerVersion(microvmDir);
 }
 
 /** `{owner}/{repo}` is gh's own placeholder for the repository of the working directory. */
@@ -138,7 +88,8 @@ function main() {
   } catch (e) {
     result = { status: 'unknown', version: '?', reason: e.message };
   }
-  const line = `runner ${result.version}: ${result.status.toUpperCase()} — ${result.reason}`;
+  const detail = result.detail ? `: ${result.detail}` : '';
+  const line = `runner ${result.version}: ${result.status.toUpperCase()} — ${result.reason}${detail}`;
   if (EXIT[result.status] === 0) {
     console.log(line);
   } else {

@@ -19,12 +19,14 @@ import { RemovalPolicy } from 'aws-cdk-lib';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALARM_PERIOD, type EnvConfig } from './env-config.js';
-import { METRIC_NAMESPACE } from '../src/shared/metrics.js';
+import { METRIC_NAMESPACE, RUNNER_CUTOFF_METRIC } from '../src/shared/metrics.js';
+import { parseCutoffRepo, readPinnedRunnerVersion } from '../src/shared/runner-cutoff.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Stack runs from dist/lib/ at synth time; NodejsFunction needs the real .ts SOURCE tree
 // (esbuild bundles from source), which lives at <repoRoot>/src.
 const SRC = path.join(__dirname, '..', '..', 'src');
+const MICROVM = path.join(__dirname, '..', '..', 'microvm');
 
 export interface ControlStackProps extends StackProps {
   envName: string;
@@ -33,6 +35,8 @@ export interface ControlStackProps extends StackProps {
   table: ddb.ITable; // shared DynamoDB table (DataStack)
   /** Per-env sizing / retention / alarm config (ADR-033). */
   config: EnvConfig;
+  /** Flavor catalog + Dockerfiles the runner pin is read from. Tests override it. */
+  microvmDir?: string;
 }
 
 /**
@@ -591,6 +595,7 @@ export class ControlStack extends Stack {
         threshold: number;
         evaluationPeriods?: number;
         comparison?: cloudwatch.ComparisonOperator;
+        treatMissingData?: cloudwatch.TreatMissingData;
       },
     ): cloudwatch.Alarm => {
       const a = new cloudwatch.Alarm(this, id, {
@@ -602,7 +607,8 @@ export class ControlStack extends Stack {
           props.comparison ?? cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
         evaluationPeriods: props.evaluationPeriods ?? 1,
         // Absence of data means "no jobs ran", not "broken" — an idle platform must not page.
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        // The runner-cutoff check is the exception: it runs on a clock, so silence is a fault.
+        treatMissingData: props.treatMissingData ?? cloudwatch.TreatMissingData.NOT_BREACHING,
       });
       a.addAlarmAction(new cwactions.SnsAction(alarmTopic));
       return a;
@@ -615,13 +621,17 @@ export class ControlStack extends Stack {
      * per-flavor set precisely so alarms have an aggregate to read (CloudWatch does not sum
      * across dimensions on its own).
      */
-    const customMetric = (metricName: string, statistic = 'Sum'): cloudwatch.Metric =>
+    const customMetric = (
+      metricName: string,
+      statistic = 'Sum',
+      period = ALARM_PERIOD,
+    ): cloudwatch.Metric =>
       new cloudwatch.Metric({
         namespace: METRIC_NAMESPACE,
         metricName,
         dimensionsMap: { env: envName },
         statistic,
-        period: ALARM_PERIOD,
+        period,
       });
 
     // Any message landing in a DLQ means repeated failure — page.
@@ -707,6 +717,65 @@ export class ControlStack extends Stack {
       threshold: config.stuckRunMinutes * 60,
       evaluationPeriods: 2,
     });
+
+    // ---- Runner-cutoff λ + schedule + alarm (ADR-065) ----
+    // Only where the operator named a repository to read through. The pin comes from the same
+    // reader the CLI uses, and it throws on a missing or divergent pin, which stops the synth.
+    if (config.runnerCutoffRepo !== undefined) {
+      const { owner, repo } = parseCutoffRepo(config.runnerCutoffRepo);
+      const cutoffLogGroup = new logs.LogGroup(this, 'RunnerCutoffLogGroup', {
+        logGroupName: `/aws/lambda/lca-${envName}-runner-cutoff`,
+        ...logDefaults,
+      });
+      const cutoff = new NodejsFunction(this, 'RunnerCutoffFn', {
+        functionName: `lca-${envName}-runner-cutoff`,
+        runtime: lambda.Runtime.NODEJS_24_X,
+        architecture: lambda.Architecture.ARM_64,
+        entry: path.join(SRC, 'runner-freshness', 'handler.ts'),
+        handler: 'handler',
+        // Twice the handler's own 30 s budget, so a hang is reported before the λ is killed.
+        timeout: Duration.seconds(60),
+        memorySize: 256,
+        logGroup: cutoffLogGroup,
+        tracing,
+        bundling,
+        environment: {
+          LCA_ENV: envName,
+          RUNNER_CUTOFF_REPO: `${owner}/${repo}`,
+          RUNNER_PIN_VERSION: readPinnedRunnerVersion(props.microvmDir ?? MICROVM),
+          APP_ID_PARAM: `${ssmPrefix}/github/app-id`,
+          APP_PEM_PARAM: `${ssmPrefix}/github/app-pem`,
+        },
+      });
+      // Its whole authority beyond logs and tracing.
+      cutoff.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'ReadAppCredentialsForRunnerCutoff',
+          actions: ['ssm:GetParameter'],
+          resources: [
+            paramArn(`${ssmPrefix}/github/app-id`),
+            paramArn(`${ssmPrefix}/github/app-pem`),
+          ],
+        }),
+      );
+      // Two runs per alarm window leaves 12 h of slack for late scheduling or metric ingestion.
+      new events.Rule(this, 'RunnerCutoffSchedule', {
+        ruleName: `lca-${envName}-runner-cutoff-schedule`,
+        description: 'Checks the pinned runner agent against the GitHub cutoff dates (ADR-065)',
+        schedule: events.Schedule.rate(Duration.hours(12)),
+        targets: [new targets.LambdaFunction(cutoff)],
+      });
+      alarm('RunnerCutoffAlarm', {
+        name: `lca-${envName}-runner-cutoff`,
+        description:
+          'The pinned runner agent is near or past its GitHub cutoff, or the check gave no usable ' +
+          'answer - see docs/RUNBOOK.md, "Runner agent cutoff"',
+        // Maximum: a healthy sample in the same window must not hide a bad one.
+        metric: customMetric(RUNNER_CUTOFF_METRIC, 'Maximum', Duration.days(1)),
+        threshold: 0,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      });
+    }
 
     // ---- API Gateway: POST /webhook ----
     const httpApi = new apigw.HttpApi(this, 'WebhookApi', {
@@ -976,6 +1045,12 @@ export class ControlStack extends Stack {
     new CfnOutput(this, 'RewriteEnabled', {
       value: String(config.rewriteEnabled),
       description: 'Auto-rewrite PR capability (contents:write). Enable with -c rewrite=true.',
+    });
+    new CfnOutput(this, 'RunnerCutoffMonitor', {
+      value: config.runnerCutoffRepo ?? 'disabled',
+      description:
+        'Repository the scheduled runner-cutoff check reads through; "disabled" means nothing is ' +
+        'checking. Enable with -c runnerCutoffRepo=owner/repo (ADR-065).',
     });
     new CfnOutput(this, 'ReaperFunctionName', { value: reaper.functionName });
     new CfnOutput(this, 'HookBrokerFunctionName', { value: hookBroker.functionName });

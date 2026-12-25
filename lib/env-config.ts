@@ -1,5 +1,6 @@
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Duration, RemovalPolicy } from 'aws-cdk-lib';
+import type { EnvLocal } from './deploy-env.js';
 
 /**
  * Per-environment deployment configuration (spec 05 § Environments, ADR-033, M5).
@@ -77,9 +78,16 @@ export interface EnvConfig {
    * disagree (a drift there is a runtime 403). Override with `-c reportsModel=…`.
    */
   reportsModelId: string;
+  /**
+   * The one `owner/repo` whose GitHub App installation the scheduled runner-cutoff check reads
+   * through (ADR-065). **Unset means no check is deployed**, in every environment: the check needs
+   * a repository the operator controls, and no default is right for another deployment.
+   */
+  runnerCutoffRepo?: string;
 }
 
 export interface EnvConfigOverrides {
+  runnerCutoffRepo?: string;
   alarmEmail?: string;
   rewriteEnabled?: boolean;
   reportsNlEnabled?: boolean;
@@ -142,7 +150,33 @@ export function envConfig(name: EnvName, overrides: EnvConfigOverrides = {}): En
       ? { reportsNlEnabled: overrides.reportsNlEnabled }
       : {}),
     ...(overrides.reportsModelId ? { reportsModelId: overrides.reportsModelId } : {}),
+    ...(overrides.runnerCutoffRepo !== undefined
+      ? { runnerCutoffRepo: overrides.runnerCutoffRepo }
+      : {}),
   };
+}
+
+/**
+ * The runner-cutoff target: `-c runnerCutoffRepo=` first, then `LCA_RUNNER_CUTOFF_REPO` in
+ * `.env.local`, else undefined (no monitor). Returned as written; ControlStack rejects a malformed
+ * or empty value, so an unexpanded shell variable cannot quietly remove the monitor.
+ *
+ * The file setting counts only in a file that also sets `LCA_DEPLOY_ENV`. `validateTarget` then
+ * refuses any other `-c env=`, so one environment's target cannot leak into another.
+ */
+export function resolveRunnerCutoffRepo(
+  context: unknown,
+  envLocal: EnvLocal | null,
+): string | undefined {
+  if (context !== undefined) return String(context);
+  const fromFile = envLocal?.LCA_RUNNER_CUTOFF_REPO;
+  if (fromFile !== undefined && !envLocal?.LCA_DEPLOY_ENV?.trim()) {
+    throw new Error(
+      'LCA_RUNNER_CUTOFF_REPO is set in .env.local without LCA_DEPLOY_ENV, so nothing says which ' +
+        'environment it belongs to. Set LCA_DEPLOY_ENV (ADR-033), or pass -c runnerCutoffRepo=.',
+    );
+  }
+  return fromFile;
 }
 
 /** Alarm evaluation period, shared so every alarm reads the same window. */

@@ -4631,9 +4631,9 @@ flip to fail-closed per job with `CSCF_FAIL_CLOSED=1`. The service-managed
 - SSC is preview, us-west-2 supported; decisions add latency per *downloaded* (uncached)
   package and are skipped for cache hits, git deps, and local paths — coverage is best-effort
   by design.
-## ADR-065 — Runner agent cutoff is read from GitHub, by a command that is not run on our runners (M6)
-**Status**: Accepted (v1) · relates to [ADR-041](#adr-041) (where the refusal was found) and
-[ADR-049](#adr-049) (image publication)
+## ADR-065 — Runner agent cutoff is read from GitHub, by checks that do not run on our runners (M6)
+**Status**: Accepted (v2, adds the scheduled check) · relates to [ADR-032](#adr-032) (metrics and
+alarms), [ADR-041](#adr-041) (where the refusal was found) and [ADR-049](#adr-049) (image publication)
 
 **Context**: GitHub stopped runner agent 2.335.1 from receiving jobs on 2026-09-24. Every flavor
 image pinned it, and it was found on 2026-11-13 by an unrelated smoke run. Nothing in the repo
@@ -4641,8 +4641,8 @@ compared the pin with GitHub's support window.
 
 **Decision**: `npm run runner:freshness` reads GitHub's per-version end-of-life schedule for the
 repo and exits 0 (supported), 1 (cutoff passed or within 21 days) or 2 (no usable answer). It is
-read-only and its tests are offline. The operator runs it weekly by hand; the procedure is in
-`docs/RUNBOOK.md`, "Runner agent cutoff". Scheduling it is deferred to a follow-up.
+read-only and its tests are offline. A λ in ControlStack applies the same rules every 12 hours and
+alarms the operator. The procedures are in `docs/RUNBOOK.md`, "Runner agent cutoff".
 
 - **GitHub's dates, not the pin's age.** The 63-day update window starts when a newer version
   becomes *available*, which can differ from its release date, and a critical fix can shorten it.
@@ -4650,17 +4650,48 @@ read-only and its tests are offline. The operator runs it weekly by hand; the pr
 - **No answer is not a pass.** A failed read, a missing field, a bad date or a schedule for
   another version is exit 2.
 
+The scheduled check (v2):
+
+- **One policy.** `src/shared/runner-cutoff.ts` holds the pin reader and the verdict rules for the
+  command, the λ and the synth. The command imports it as TypeScript source, which our Node floor
+  runs without a build. The synth reads the pin from every catalog Dockerfile and bakes it into the
+  λ; a missing or divergent pin stops the synth.
+- **One configured repository, no default.** `-c runnerCutoffRepo=` or `LCA_RUNNER_CUTOFF_REPO` in an
+  `.env.local` that also names its environment. Unset deploys no λ and no alarm, and the
+  `RunnerCutoffMonitor` stack output reads `disabled`. A tenant's repository is never used.
+- **A narrow token.** The λ uses the App's existing `administration` permission to mint a token for
+  that one repository with `administration: read`, and keeps it out of the shared token cache. Its
+  role reads two SSM parameters and nothing else. The App manifest is unchanged.
+- **One 0/1 sample per attempt.** `RunnerCutoffAtRisk` is 0 for supported and 1 for near, expired or
+  unknown. The alarm takes the 24-hour `Maximum`, so a duplicate healthy run cannot hide a bad one.
+  It is the only alarm that treats missing data as breaching: this check runs on a clock, so silence
+  is a fault, where for the others it means an idle platform.
+- **Failure categories, not messages.** Logs carry our own step name and an HTTP status or category.
+  Upstream error text and response values are dropped.
+
 **Alternatives rejected**:
 
 - _A step in our own CI._ CI runs on the images being checked, so it stops when they do. The
   endpoint also needs repository admin access, which `GITHUB_TOKEN` cannot be granted.
 - _A test in `npm test`._ It would make an offline suite depend on GitHub and on the date.
+- _Add it to the Reaper._ That role can terminate microVMs and write the run table, and a Reaper
+  fault would take the check down with it.
+- _Alarm on the λ's `Errors` metric._ It does not see a disabled schedule, and it cannot tell a
+  cutoff from a crash.
+- _Read the version from the live images._ The publisher does not record the agent version it baked,
+  so there is nothing to compare, and the λ would need image access.
 - _Rebuild automatically on exit 1._ An image rebuild needs a drained fleet and an operator
   (ADR-049).
 
 **Consequences**:
 
-- Until it is scheduled, a missed weekly run goes unnoticed. A scheduled Lambda could use the
-  GitHub App's existing `administration` permission, but needs a control-plane deploy.
-- It checks the source pin. After a bump it is green before the images are rebuilt, so the
-  rebuild and a real job per flavor remain the proof.
+- The weekly manual run continues until the operator has deployed the λ in dev and proven the
+  notification. The command stays for image rollouts and as the fallback.
+- Both check a source pin, the λ the one from the last Control deploy. Neither proves what an image
+  runs, so the rebuild and a real job per flavor remain the proof. Control is redeployed after that
+  proof, so the λ keeps watching the old version while images still carry it.
+- A Control deploy that omits the setting removes the check. The stack output and the runbook are the
+  only guards against that.
+- One failed read, such as a GitHub outage during a run, alarms for about 24 hours. A check that has
+  stopped alarms later than that, because CloudWatch re-uses old datapoints before it counts data as
+  missing. The 21-day window absorbs both.

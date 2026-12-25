@@ -81,6 +81,16 @@ export class GithubApiError extends Error {
   }
 }
 
+/** A GitHub response whose body was not JSON. Carries the status, never the body. */
+export class GithubNonJsonError extends Error {
+  readonly status: number;
+  constructor(path: string, status: number, bytes: number, requestId: string) {
+    super(`GitHub ${path} returned non-JSON (HTTP ${status}, ${bytes} bytes)${requestId}`);
+    this.name = 'GithubNonJsonError';
+    this.status = status;
+  }
+}
+
 /** The HTTP status of a GitHub API failure, or undefined when it was not an API response. */
 export function githubErrorStatus(err: unknown): number | undefined {
   if (err instanceof GithubApiError) return err.status;
@@ -146,10 +156,7 @@ async function githubJson<T>(
   if (!parsed) {
     // Do NOT echo the raw body: a non-JSON response comes from an intermediary (proxy, WAF,
     // error page) which may reflect the request — including a submitted credential.
-    throw new Error(
-      `GitHub ${path} returned non-JSON (HTTP ${res.status}, ${text.length} bytes)` +
-        requestIdOf(res),
-    );
+    throw new GithubNonJsonError(path, res.status, text.length, requestIdOf(res));
   }
   if (res.status >= 400) {
     // Only GitHub's own `message` field, never the raw body, and literal-redacted on top:
@@ -255,6 +262,91 @@ export async function getInstallationToken(
     expiresAt: new Date(body.expires_at).getTime(),
   });
   return body.token;
+}
+
+/**
+ * A failed step of the runner-cutoff read (ADR-065). The message is only our own step name plus a
+ * failure category, so it is safe to log and show: no credential, response body or upstream text.
+ */
+export class RunnerScheduleError extends Error {
+  constructor(step: string, category: string) {
+    super(`${step}: ${category}`);
+    this.name = 'RunnerScheduleError';
+  }
+}
+
+/**
+ * GitHub's end-of-life schedule for one runner version, as seen by one configured repository.
+ *
+ * Mints its own token, scoped to that repository with `administration: read`. It neither reads nor
+ * fills `tokenCache`: that cache is keyed by installation alone, so sharing it would hand this
+ * caller an unrestricted token, or hand another caller this one. The body is returned unvalidated;
+ * `evaluateCutoffs` decides what it means.
+ */
+export async function getRunnerVersionSchedule(params: {
+  appId: string;
+  pem: string;
+  owner: string;
+  repo: string;
+  version: string;
+  /** Abort the requests, see `githubJson`. */
+  signal?: AbortSignal;
+}): Promise<unknown> {
+  const { owner, repo, signal } = params;
+  const step = async <T>(name: string, run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (err) {
+      const category =
+        err instanceof GithubApiError
+          ? `HTTP ${err.status}`
+          : err instanceof GithubNonJsonError
+            ? `invalid JSON (HTTP ${err.status})`
+            : 'request failed';
+      throw new RunnerScheduleError(name, category);
+    }
+  };
+
+  let jwt: string;
+  try {
+    jwt = createAppJwt(params.appId, params.pem);
+  } catch {
+    throw new RunnerScheduleError('app credentials', 'private key is not usable');
+  }
+
+  const installation = await step('installation lookup', () =>
+    githubJson<{ id?: unknown } | null>(`/repos/${owner}/${repo}/installation`, {
+      token: jwt,
+      tokenType: 'Bearer',
+      signal,
+    }),
+  );
+  const installationId = installation.body?.id;
+  if (!Number.isSafeInteger(installationId)) {
+    throw new RunnerScheduleError('installation lookup', 'unusable response');
+  }
+
+  const minted = await step('token mint', () =>
+    githubJson<{ token?: unknown } | null>(`/app/installations/${installationId}/access_tokens`, {
+      method: 'POST',
+      token: jwt,
+      tokenType: 'Bearer',
+      body: { repositories: [repo], permissions: { administration: 'read' } },
+      signal,
+    }),
+  );
+  const token = minted.body?.token;
+  if (typeof token !== 'string' || !token) {
+    throw new RunnerScheduleError('token mint', 'unusable response');
+  }
+
+  const schedule = await step('schedule read', () =>
+    githubJson<unknown>(
+      `/repos/${owner}/${repo}/actions/runners/deprecations/${encodeURIComponent(params.version)}`,
+      { token, tokenType: 'token', signal },
+    ),
+  );
+  return schedule.body;
 }
 
 /**

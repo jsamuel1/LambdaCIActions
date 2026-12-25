@@ -29,7 +29,7 @@ import { WebStack } from '../lib/web-stack.js';
 import { CertStack } from '../lib/cert-stack.js';
 import { DeployStack } from '../lib/deploy-stack.js';
 import { loadEnvLocal, validateTarget } from '../lib/deploy-env.js';
-import { envConfig } from '../lib/env-config.js';
+import { envConfig, resolveRunnerCutoffRepo } from '../lib/env-config.js';
 import { resolveConsoleDomain } from '../lib/console-domain.js';
 
 const app = new App();
@@ -78,6 +78,9 @@ const tagPrefix = 'lca';
 //                                      drops the Bedrock grant — ADR-044)
 //   -c reportsModel=<bedrock-model-id> override the assistant's model (moves the IAM grant
 //                                      with it, so the two cannot disagree)
+//   -c runnerCutoffRepo=owner/repo     deploy the scheduled runner-cutoff check and its alarm
+//                                      (NONE without it; ADR-065). `.env.local` can hold it as
+//                                      LCA_RUNNER_CUTOFF_REPO so a later deploy keeps the check.
 const alarmEmail = app.node.tryGetContext('alarmEmail') as string | undefined;
 const rewriteCtx = app.node.tryGetContext('rewrite') as string | boolean | undefined;
 const reportsNlCtx = app.node.tryGetContext('reportsNl') as string | boolean | undefined;
@@ -94,6 +97,7 @@ const config = envConfig(envName, {
     ? {}
     : { reportsNlEnabled: !(reportsNlCtx === false || reportsNlCtx === 'false') }),
   ...(reportsModelCtx ? { reportsModelId: reportsModelCtx } : {}),
+  runnerCutoffRepo: resolveRunnerCutoffRepo(app.node.tryGetContext('runnerCutoffRepo'), envLocal),
 });
 
 // Phase 1: compute-plane image infra (deploy first; images built out-of-band by

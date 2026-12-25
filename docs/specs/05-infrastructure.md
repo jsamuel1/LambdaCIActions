@@ -79,7 +79,7 @@ CDK v2 (TypeScript). Split so the compute plane can be built before the control 
 | Stack | Contains | Notes |
 |---|---|---|
 | `ImageStack` | microVM code bucket, image build role, (image ARNs via build script) | Deploy first; images built out-of-band |
-| `ControlStack` | API GW `/webhook`, Ingest λ, SQS + DLQ, Provision λ, Discovery λ, Hook broker λ, Reaper λ + schedule | Depends on image ARNs in config |
+| `ControlStack` | API GW `/webhook`, Ingest λ, SQS + DLQ, Provision λ, Discovery λ, Hook broker λ, Reaper λ + schedule; optional runner-cutoff λ + schedule (ADR-065) | Depends on image ARNs in config |
 | `DataStack` | DynamoDB table + GSI1 (status/time) + GSI2 (repo/time, ADR-023) | Shared by all planes |
 | `MgmtStack` | HTTP API `/api/*` + `/auth/*`, Mgmt API λ | Management plane (M4). IAM boundary per ADR-025 |
 | `WebStack` | S3 (OAC, private) + CloudFront; API attached as `/api/*` + `/auth/*` behaviors; vanity alias + A/AAAA records when a console domain is configured | Hosts the SPA; single origin per ADR-024, vanity domain per ADR-036 |
@@ -223,6 +223,7 @@ Least privilege per Lambda:
 | Ingest | read webhook secret; `sqs:SendMessage`; `dynamodb:PutItem/UpdateItem` (installations, runs) |
 | Provision | read app-pem + image ARNs; mint GitHub tokens (network egress); launch/terminate microVMs (region-scoped — the GA API can't tag VMs, ADR-015); write runs |
 | Reaper | list live microVMs + terminate orphans (by run-store `microvmId`); update run rows; queue reconciler (ADR-063): read app-id/app-pem (`ssm:GetParameter`) to confirm a candidate job is still queued at GitHub, and `sqs:SendMessage` on the provisioning queue to re-enqueue it |
+| Runner cutoff | read app-id/app-pem (`ssm:GetParameter` on those two paths) to mint a GitHub token for the one configured repo with `administration: read`. **Nothing else** — no table, queue, image, microVM or SSM write (ADR-065, asserted in `test/runner-cutoff-infra.test.mjs`) |
 | Hook broker | `dynamodb:GetItem` on the run table (no Query/Scan, no index); `lambda:TerminateMicrovm` (region-scoped). Called ONLY by microVMs, token-gated to the caller's own run; 20 reserved concurrent executions (ADR-021) |
 | microVM exec role | its own log group; `lambda:InvokeFunction` on the hook broker ARN. **Nothing else** — no DynamoDB, no microVM control (ADR-021) |
 | Mgmt API | read the shared table + run log group; `dynamodb:UpdateItem` (config only — no Put/Delete); `sqs:SendMessage` on the discovery queue; read ONLY its own OAuth/session secrets plus the two **non-secret** config params it reports as effective values (`config/runner-labels`, `config/platform-admins`); `ssm:DescribeParameters` for presence checks; `lambda:InvokeFunction` on the App-config broker ARN and nothing else. **No** token minting, **no** microVM launch/terminate, **no** `iam:PassRole`, **no** access to the App PEM, **no** `ssm:PutParameter` of any kind (ADR-025 + ADR-034, asserted in `test/mgmt-stack.test.mjs`) |
@@ -261,7 +262,8 @@ template, so re-widening the role fails the build.
 - **Metrics** (M5, ADR-032): emitted as **CloudWatch EMF log lines**, not `PutMetricData` — no
   extra hot-path API call and no `cloudwatch:PutMetricData` grant on any Lambda. Namespace
   `LambdaCIActions`; today's metrics are `RunsProvisioned`, `ProvisionLatency`,
-  `ProvisionFailures`, `QuotaThrottles`, `RunsMisattributed` (ADR-061) and `RequeuedJobs` (one
+  `ProvisionFailures`, `QuotaThrottles`, `RunsMisattributed` (ADR-061), `RunnerCutoffAtRisk` (0/1
+  per scheduled runner-agent check, ADR-065) and `RequeuedJobs` (one
   per stranded queued job the Reaper's queue reconciler re-provisioned, ADR-063 — a steady
   nonzero rate means VMs are dying without taking their jobs; read the reaper log for why).
   Two dimension sets are published per datum: the full
@@ -273,8 +275,10 @@ template, so re-widening the role fails the build.
   discovery DLQ depth > 0; `QuotaThrottles > 0`; `ProvisionFailures` above the env threshold;
   per-λ `Errors` (Ingest / Provision / hook broker / Reaper); provisioning-queue **age of
   oldest message** — the only signal that catches "Provision stopped consuming", which produces
-  no error metric anywhere. All treat missing data as *not breaching* so an idle platform never
-  pages. Subscribe a recipient with `-c alarmEmail=…` (unsubscribed by default: an alarm topic
+  no error metric anywhere. All of these treat missing data as *not breaching* so an idle platform
+  never pages. The exception is `lca-<env>-runner-cutoff`, present only where
+  `runnerCutoffRepo` is configured: it reads a scheduled check, so missing data is *breaching*
+  (ADR-065). Subscribe a recipient with `-c alarmEmail=…` (unsubscribed by default: an alarm topic
   with no subscriber is a silent alarm, but a committed address would be wrong for every other
   deployment).
 - **Tracing**: X-Ray **active tracing on the Lambdas** on the hot path (per-env, ADR-033:

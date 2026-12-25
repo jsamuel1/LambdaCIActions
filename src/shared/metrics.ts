@@ -25,6 +25,9 @@ import { CloudWatchClient, PutMetricDataCommand } from '@aws-sdk/client-cloudwat
 
 export const METRIC_NAMESPACE = 'LambdaCIActions';
 
+/** 0 = the pinned runner agent is supported; 1 = near, expired or unknown (ADR-065). */
+export const RUNNER_CUTOFF_METRIC = 'RunnerCutoffAtRisk';
+
 export type MetricUnit = 'Count' | 'Milliseconds' | 'Seconds' | 'None';
 
 export interface MetricDatum {
