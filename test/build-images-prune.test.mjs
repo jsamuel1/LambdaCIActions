@@ -3,9 +3,12 @@
 // Deleting an old image version puts the whole image back into `UPDATING` for a few seconds, so
 // the label step used to read `UPDATING` and abort a rebuild that had succeeded.
 //
-// These tests run the real script against a stateful stub `aws`. Time is virtual: the script
-// waits by spawning `sleep`, so a stub `sleep` records the seconds and a preload makes
-// `Date.now()` advance by exactly that much.
+// These tests run the real script against a stateful stub `aws`. Time is virtual: a preload
+// replaces both clocks, and only a `sleep` or a read marked `takes` moves them.
+//
+// The script mutates AWS, so a run must be unable to reach the real one. It gets a repo root of
+// its own (so no `.env.local`), a synthetic pin, no inherited environment, and a PATH holding
+// nothing but the stubs: a stub that cannot start is an ENOENT, not the next `aws` along.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -14,33 +17,22 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { catalogFlavors } from '../dist/src/shared/flavor-reconcile.js';
-import { loadEnvLocal, validateTarget } from '../dist/lib/deploy-env.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FLAVORS = catalogFlavors();
 const FIRST = FLAVORS[0];
 const ALL_LABELS = FLAVORS.map((f) => f.label).join(',');
 
-// The script resolves its pin from a machine-local `.env.local` first, so the stub has to answer
-// for whatever that names. A pin the script would itself reject skips with the reason.
-const RAW_PIN = loadEnvLocal(REPO_ROOT) ?? {
-  LCA_DEPLOY_ACCOUNT: '111122223333',
-  LCA_DEPLOY_REGION: 'us-west-2',
-};
-let pin = null;
-let skip = false;
-try {
-  pin = validateTarget(RAW_PIN);
-} catch (e) {
-  skip = `unusable deploy pin: ${e.message}`;
-}
-const ENV = pin?.env ?? 'dev';
+const ENV = 'dev';
+const ACCOUNT = '111122223333';
+const REGION = 'us-west-2';
 const LABELS_PARAM = `/lca/${ENV}/config/runner-labels`;
 const arnParam = (name) => `/lca/${ENV}/config/image-arn-${name}`;
 
 /**
  * Runs inside the stub `aws`. Each image holds a queue of states: a read consumes one, and the
- * last repeats forever. `ABSENT` and `DENIED` are failed reads. Every call is logged.
+ * last repeats forever. `ABSENT` and `DENIED` are failed reads, and `{ state, takes }` is a read
+ * that takes that many virtual seconds. Every call is logged.
  */
 function stubMain(fs, dir, argv) {
   const file = `${dir}/plane.json`;
@@ -81,7 +73,8 @@ function stubMain(fs, dir, argv) {
       return finish({ items: [{ imageArn: 'arn:aws:lambda:us-west-2:aws:microvm-image:al2023-1' }] });
     case 'lambda-microvms get-microvm-image': {
       const queue = plane.states[arn] ?? ['UPDATED'];
-      const state = queue[0];
+      const { state, takes = 0 } = queue[0].state ? queue[0] : { state: queue[0] };
+      fs.writeFileSync(`${dir}/took`, String(takes));
       plane.states[arn] = queue.length > 1 ? queue.slice(1) : queue;
       entry.state = state;
       if (state === 'ABSENT') return finish(null, 'ResourceNotFoundException');
@@ -107,38 +100,74 @@ function stubMain(fs, dir, argv) {
   }
 }
 
+/**
+ * Preloaded into the script: a virtual clock that advances by what each child process "took". A
+ * child that outlasts its `timeout` is reported the way Node reports one, at the moment it would
+ * have been killed.
+ */
+function virtualTime(cp, fs, syncBuiltinESMExports, dir) {
+  let now = 0;
+  const epoch = 1_800_000_000_000;
+  Date.now = () => epoch + now;
+  performance.now = () => now;
+  const { spawnSync } = cp;
+  cp.spawnSync = (cmd, args, { timeout = Infinity, ...options } = {}) => {
+    fs.writeFileSync(`${dir}/took`, '0');
+    const r = spawnSync(cmd, args, options);
+    const seconds = cmd === 'sleep' ? args[0] : fs.readFileSync(`${dir}/took`, 'utf8');
+    const took = 1000 * Number(seconds);
+    now += Math.min(took, timeout);
+    fs.writeFileSync(`${dir}/elapsed`, String(now / 1000));
+    if (took <= timeout) return r;
+    const error = Object.assign(new Error(`spawnSync ${cmd} ETIMEDOUT`), { code: 'ETIMEDOUT' });
+    return { ...r, status: null, signal: options.killSignal ?? 'SIGTERM', stdout: '', error };
+  };
+  syncBuiltinESMExports();
+}
+
 /** Run the script. `afterPrune` is what the image reports once a version has been deleted. */
-function run(t, args, { afterPrune, labels = ALL_LABELS, states = {} }) {
+function run(t, args, { afterPrune, labels = ALL_LABELS, states = {}, awsShebang = '#!/bin/sh' }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-build-prune-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+  // Copied, not linked: the script finds its repo root from its own real path.
+  const script = path.join(root, 'scripts', 'build-images.mjs');
+  fs.copyFileSync(path.join(REPO_ROOT, 'scripts', 'build-images.mjs'), script);
+  for (const d of ['dist', 'microvm']) fs.symlinkSync(path.join(REPO_ROOT, d), path.join(root, d));
+
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   const exe = (name, body) => fs.writeFileSync(path.join(bin, name), body, { mode: 0o755 });
-  exe(
-    'aws',
-    `#!${process.execPath}\n(${stubMain})(require('node:fs'), ${JSON.stringify(dir)}, process.argv.slice(2));\n`,
+  const stub = path.join(dir, 'aws.cjs');
+  fs.writeFileSync(
+    stub,
+    `(${stubMain})(require('node:fs'), ${JSON.stringify(dir)}, process.argv.slice(2));\n`,
   );
-  exe('sleep', `#!/bin/sh\necho "$1" >> '${dir}/slept'\n`);
+  exe('aws', `${awsShebang}\nexec '${process.execPath}' '${stub}' "$@"\n`);
+  exe('sleep', '#!/bin/sh\nexit 0\n');
   exe('zip', '#!/bin/sh\nexit 0\n');
-  fs.writeFileSync(path.join(dir, 'slept'), '');
+  fs.writeFileSync(path.join(dir, 'elapsed'), '0');
   fs.writeFileSync(path.join(dir, 'calls.jsonl'), '');
-  const sleptSeconds = `fs.readFileSync(${JSON.stringify(path.join(dir, 'slept'))}, 'utf8')
-    .split('\\n').reduce((sum, s) => sum + Number(s), 0)`;
   const clock = path.join(dir, 'clock.mjs');
   fs.writeFileSync(
     clock,
-    `import fs from 'node:fs';\nDate.now = () => 1_800_000_000_000 + 1000 * ${sleptSeconds};\n`,
+    `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+(${virtualTime})(cp, fs, syncBuiltinESMExports, ${JSON.stringify(dir)});
+`,
   );
   fs.writeFileSync(
     path.join(dir, 'plane.json'),
     JSON.stringify({
-      account: pin.account,
+      account: ACCOUNT,
       afterPrune,
       states,
       params: {
         ...(labels === null ? {} : { [LABELS_PARAM]: labels }),
         [`/lca/${ENV}/config/image-code-bucket`]: 'bucket',
-        [`/lca/${ENV}/config/image-build-role-arn`]: 'arn:aws:iam::111122223333:role/build',
+        [`/lca/${ENV}/config/image-build-role-arn`]: `arn:aws:iam::${ACCOUNT}:role/build`,
         [arnParam(FIRST.name)]: imageArn(FIRST.name),
       },
     }),
@@ -146,25 +175,18 @@ function run(t, args, { afterPrune, labels = ALL_LABELS, states = {} }) {
 
   const r = spawnSync(
     process.execPath,
-    [
-      '--import',
-      pathToFileURL(clock).href,
-      path.join(REPO_ROOT, 'scripts', 'build-images.mjs'),
-      '--env',
-      ENV,
-      ...args,
-    ],
+    ['--import', pathToFileURL(clock).href, script, '--env', ENV, ...args],
     {
       encoding: 'utf8',
-      cwd: REPO_ROOT,
+      cwd: root,
       timeout: 120_000, // a hung poll fails here instead of hanging the suite
       env: {
-        ...process.env,
-        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        PATH: bin,
+        HOME: dir,
         TMPDIR: dir, // the script's staged contexts are removed with the fixture
-        LCA_DEPLOY_ACCOUNT: pin.account,
-        LCA_DEPLOY_REGION: pin.region,
-        LCA_DEPLOY_ENV: pin.env ?? '',
+        LCA_DEPLOY_ACCOUNT: ACCOUNT,
+        LCA_DEPLOY_REGION: REGION,
+        LCA_DEPLOY_ENV: ENV,
       },
     },
   );
@@ -175,7 +197,7 @@ function run(t, args, { afterPrune, labels = ALL_LABELS, states = {} }) {
     status: r.status,
     out: `${r.stdout}\n${r.stderr}`,
     calls,
-    slept: lines('slept').reduce((sum, s) => sum + Number(s), 0),
+    elapsed: Number(lines('elapsed')[0]), // virtual seconds
     updated: of('update-microvm-image').map((c) => c.image),
     deleted: of('delete-microvm-image-version'),
     labelWrites: of('put-parameter').filter((c) => c.name === LABELS_PARAM),
@@ -185,11 +207,11 @@ function run(t, args, { afterPrune, labels = ALL_LABELS, states = {} }) {
 
 const imageName = (name) => `lca-${ENV}-${name}`;
 const imageArn = (name) =>
-  `arn:aws:lambda:${pin.region}:${pin.account}:microvm-image:${imageName(name)}`;
+  `arn:aws:lambda:${REGION}:${ACCOUNT}:microvm-image:${imageName(name)}`;
 const ONE = ['--flavor', FIRST.name, '--rebuild'];
 const TRANSIENT = ['UPDATING', 'UPDATING', 'UPDATED'];
 
-test('single flavor: a prune that briefly reports UPDATING does not fail the rebuild', { skip }, (t) => {
+test('single flavor: a prune that briefly reports UPDATING does not fail the rebuild', (t) => {
   const r = run(t, ONE, { afterPrune: TRANSIENT });
   assert.equal(r.status, 0, r.out);
   // The transition was really driven: one stale version of four deleted, then the image was read
@@ -204,20 +226,20 @@ test('single flavor: a prune that briefly reports UPDATING does not fail the reb
   assert.deepEqual(r.labelWrites, []);
 });
 
-test('an update without --rebuild takes the same path', { skip }, (t) => {
+test('an update without --rebuild takes the same path', (t) => {
   const r = run(t, ['--flavor', FIRST.name], { afterPrune: TRANSIENT });
   assert.equal(r.status, 0, r.out);
   assert.equal(r.deleted.length, 1);
 });
 
-test('catalog: every flavor is built although each prune reports UPDATING', { skip }, (t) => {
+test('catalog: every flavor is built although each prune reports UPDATING', (t) => {
   const r = run(t, ['--rebuild'], { afterPrune: TRANSIENT });
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(r.updated, FLAVORS.map((f) => imageName(f.name)));
   assert.equal(r.deleted.length, FLAVORS.length);
 });
 
-test('a missing label is appended after the ARN write, on a usable read', { skip }, (t) => {
+test('a missing label is appended after the ARN write, on a usable read', (t) => {
   const r = run(t, ONE, { afterPrune: TRANSIENT, labels: 'ubuntu-latest' });
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(r.labelWrites.map((c) => c.value), [`ubuntu-latest,${FIRST.label}`]);
@@ -230,31 +252,64 @@ test('a missing label is appended after the ARN write, on a usable read', { skip
   assert.equal(lastRead.state, 'UPDATED', 'the read behind the label write must be usable');
 });
 
-for (const [name, afterPrune, message] of [
-  ['UPDATE_FAILED', ['UPDATING', 'UPDATE_FAILED'], /is UPDATE_FAILED, not a usable state/],
-  ['an absent image', ['ABSENT'], /is absent, not a usable state/],
-  ['an unreadable image', ['DENIED'], /could NOT be read/],
-  ['an image stuck in UPDATING', ['UPDATING'], /post-prune settle timeout/],
+// Virtual seconds: the build poll waits 15 before the prune, and the settle budget is 300.
+const SETTLE_START = 15;
+const SETTLE_END = SETTLE_START + 300;
+const TIMEOUT = /post-prune settle timeout/;
+
+test('a slow read that answers inside the settle budget is accepted', (t) => {
+  const r = run(t, ONE, { afterPrune: ['UPDATING', { state: 'UPDATED', takes: 294 }] });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.elapsed, SETTLE_END - 1);
+});
+
+for (const [name, afterPrune, message, elapsed] of [
+  ['UPDATE_FAILED', ['UPDATING', 'UPDATE_FAILED'], /is UPDATE_FAILED, not a usable state/, SETTLE_START + 5],
+  ['an absent image', ['ABSENT'], /is absent, not a usable state/, SETTLE_START],
+  ['an unreadable image', ['DENIED'], /could NOT be read/, SETTLE_START],
+  ['an image stuck in UPDATING', ['UPDATING'], TIMEOUT, SETTLE_END],
+  // The read is cut off at the deadline, whatever it would have said.
+  ['a read that hangs', ['UPDATING', { state: 'UPDATED', takes: 3600 }], TIMEOUT, SETTLE_END],
+  // The read completes, but only as the budget runs out.
+  ['a usable read that is too late', ['UPDATING', { state: 'UPDATED', takes: 295 }], TIMEOUT, SETTLE_END],
+  // Two seconds are left, so the 5 s delay is cut short too.
+  ['a delay that would overrun', [{ state: 'UPDATING', takes: 298 }, 'UPDATED'], TIMEOUT, SETTLE_END],
 ]) {
-  test(`${name} after the prune stops the catalog run and writes no label`, { skip }, (t) => {
+  test(`${name} after the prune stops the catalog run and writes no label`, (t) => {
     const r = run(t, ['--rebuild'], { afterPrune, labels: 'ubuntu-latest' });
     assert.equal(r.status, 1, r.out);
     assert.match(r.out, message);
+    assert.equal(r.elapsed, elapsed);
     assert.equal(r.deleted.length, 1, 'the failure must come after the prune');
     assert.deepEqual(r.updated, [imageName(FIRST.name)], 'no later flavor may be built');
     assert.deepEqual(r.labelWrites, []);
   });
 }
 
-test('the settle wait is bounded, and its error names the no-rebuild recovery', { skip }, (t) => {
+test('the settle timeout names the no-rebuild recovery', (t) => {
   const r = run(t, ONE, { afterPrune: ['UPDATING'] });
   assert.equal(r.status, 1, r.out);
-  // 15 s of this is the build poll; the rest is the settle deadline, in virtual time.
-  assert.equal(r.slept, 15 + 300);
   assert.match(r.out, new RegExp(`--env ${ENV} --flavor ${FIRST.name} --publish-label-only`));
 });
 
-test('--skip-label still settles the image but never touches the allowlist', { skip }, (t) => {
+test('fixture: a stub aws that cannot start fails the run instead of finding another aws', (t) => {
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-other-aws-'));
+  const reached = path.join(elsewhere, 'reached');
+  fs.writeFileSync(path.join(elsewhere, 'aws'), `#!/bin/sh\necho x > '${reached}'\n`, { mode: 0o755 });
+  const { PATH } = process.env;
+  process.env.PATH = `${elsewhere}${path.delimiter}${PATH}`;
+  t.after(() => {
+    process.env.PATH = PATH;
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  });
+  const r = run(t, ONE, { afterPrune: TRANSIENT, awsShebang: '#!/nonexistent/interpreter' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /Cannot resolve caller identity/);
+  assert.deepEqual(r.calls, []);
+  assert.equal(fs.existsSync(reached), false, 'another aws on the caller PATH was executed');
+});
+
+test('--skip-label still settles the image but never touches the allowlist', (t) => {
   const args = [...ONE, '--skip-label'];
   const ok = run(t, args, { afterPrune: TRANSIENT, labels: 'ubuntu-latest' });
   assert.equal(ok.status, 0, ok.out);
@@ -265,20 +320,20 @@ test('--skip-label still settles the image but never touches the allowlist', { s
   assert.equal(failed.status, 1, 'a failed image must not be reported as a successful build');
 });
 
-test('--publish-label-only refuses an UPDATING image at once, without waiting', { skip }, (t) => {
+test('--publish-label-only refuses an UPDATING image at once, without waiting', (t) => {
   const r = run(t, ['--flavor', FIRST.name, '--publish-label-only'], {
     labels: 'ubuntu-latest',
     states: { [imageArn(FIRST.name)]: ['UPDATING', 'UPDATED'] },
   });
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /refusing to add .* is UPDATING, not a usable state/);
-  assert.equal(r.slept, 0);
+  assert.equal(r.elapsed, 0);
   assert.deepEqual(r.labelWrites, []);
 });
 
-test('--dry-run makes no AWS call and does not wait', { skip }, (t) => {
+test('--dry-run makes no AWS call and does not wait', (t) => {
   const r = run(t, ['--rebuild', '--dry-run'], {});
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(r.calls, []);
-  assert.equal(r.slept, 0);
+  assert.equal(r.elapsed, 0);
 });

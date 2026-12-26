@@ -3047,8 +3047,9 @@ harm this ADR is about. `--flavor <name>` does one; the default (or `--all`) doe
 
 The build then prunes old versions, and deleting a version puts the whole image back into
 `UPDATING` for a few seconds. So the build path re-reads the image after the prune and waits up
-to 5 minutes for `CREATED`/`UPDATED`; that read is the one the label guard sees. Only `UPDATING`
-is waited on: a failed, absent or unreadable image, or the timeout, fails the run before the next
+to 5 minutes for `CREATED`/`UPDATED`; that read is the one the label guard sees. The 5 minutes
+cover the reads as well as the delays between them, and an answer that arrives later does not
+count. Only `UPDATING` is waited on: a failed, absent or unreadable image, or the timeout, fails the run before the next
 flavor, with or without `--skip-label`. `--publish-label-only` does not wait.
 
 **3. `npm run flavors:reconcile` — drift is a command.** Read-only by default: per flavor it

@@ -77,6 +77,8 @@ const KEEP_VERSIONS = 3;
 /** Bounds on the post-prune wait. Deleting a version takes seconds, not a build's minutes. */
 const SETTLE_TIMEOUT_SECONDS = 5 * 60;
 const SETTLE_POLL_SECONDS = 5;
+/** `imageState`'s answer when its `timeoutMs` ran out before AWS replied. */
+const READ_TIMED_OUT = Symbol('image read timed out');
 
 function parseArgs(argv) {
   const args = {};
@@ -275,13 +277,21 @@ function ssmGetOptional(name, reconcile) {
  * with no `lambda-microvms` service). The three are different facts, and `ensureLabel` must not
  * tell an operator their freshly built image is "absent" when the truth is that we never asked
  * successfully — see classifyImageProbeFailure in src/shared/flavor-reconcile.ts.
+ *
+ * With `timeoutMs` (a positive integer) a read that takes longer is killed and answers
+ * `READ_TIMED_OUT`. SIGKILL, because the caller's bound must hold even if `aws` ignores SIGTERM.
  */
-function imageState(imageArn, reconcile) {
+function imageState(imageArn, reconcile, timeoutMs) {
   if (DRY_RUN) return 'CREATED';
   const full = REGION
     ? ['lambda-microvms', 'get-microvm-image', '--image-identifier', imageArn, '--region', REGION]
     : ['lambda-microvms', 'get-microvm-image', '--image-identifier', imageArn];
-  const r = spawnSync('aws', full, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  const r = spawnSync('aws', full, {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    ...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: 'SIGKILL' }),
+  });
+  if (r.error?.code === 'ETIMEDOUT') return READ_TIMED_OUT;
   if (r.status !== 0) {
     return reconcile.classifyImageProbeFailure(r.stderr) === 'absent' ? null : undefined;
   }
@@ -316,31 +326,37 @@ function unusableReason(state, reconcile) {
  *
  * Only `UPDATING` is waited on. A failed, absent or unreadable image throws at once, which stops
  * a catalog run before the next flavor.
+ *
+ * One monotonic budget covers the whole wait: each read and each delay may block only for what is
+ * left of it, and a usable state that arrives after it has run out does not count.
  */
 function settleAfterPrune(flavor, imageArn, reconcile) {
-  const deadline = Date.now() + SETTLE_TIMEOUT_SECONDS * 1000;
-  for (;;) {
-    const state = imageState(imageArn, reconcile);
-    if (reconcile.mayClaimLabel({ imageArn, imageState: state })) return state;
-    if (state !== 'UPDATING') {
+  const end = performance.now() + SETTLE_TIMEOUT_SECONDS * 1000;
+  const remainingMs = () => Math.ceil(end - performance.now());
+  for (let left = remainingMs(); left > 0; left = remainingMs()) {
+    const state = imageState(imageArn, reconcile, left);
+    if (state === READ_TIMED_OUT) break;
+    const usable = reconcile.mayClaimLabel({ imageArn, imageState: state });
+    if (!usable && state !== 'UPDATING') {
       throw new Error(
         `image ${imageArn} is ${unusableReason(state, reconcile)} after its build and prune.`,
       );
     }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `image ${imageArn} was still UPDATING ${SETTLE_TIMEOUT_SECONDS}s after its build ` +
-          'succeeded and old versions were pruned (post-prune settle timeout, not a build ' +
-          'timeout). Its ARN is already published, so do not rebuild it' +
-          (SKIP_LABEL
-            ? '.'
-            : ': once it reads UPDATED, run `npm run build:images -- ' +
-              `--env ${ENV} --flavor ${flavor.name} --publish-label-only\`.`),
-      );
-    }
+    left = remainingMs();
+    if (left <= 0) break;
+    if (usable) return state;
     console.log(`  state=${state} (settling after prune)`);
-    spawnSync('sleep', [String(SETTLE_POLL_SECONDS)]);
+    spawnSync('sleep', [String(SETTLE_POLL_SECONDS)], { timeout: left, killSignal: 'SIGKILL' });
   }
+  throw new Error(
+    `image ${imageArn} did not read as usable within ${SETTLE_TIMEOUT_SECONDS}s after its build ` +
+      'succeeded and old versions were pruned (post-prune settle timeout, not a build ' +
+      'timeout). Its ARN is already published, so do not rebuild it' +
+      (SKIP_LABEL
+        ? '.'
+        : ': once it reads UPDATED, run `npm run build:images -- ' +
+          `--env ${ENV} --flavor ${flavor.name} --publish-label-only\`.`),
+  );
 }
 
 /**
