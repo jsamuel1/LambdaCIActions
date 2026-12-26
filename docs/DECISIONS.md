@@ -3045,6 +3045,12 @@ left alone across a rebuild (`ensureLabel` is idempotent and append-only): remov
 re-adding it would open a window in which live jobs stop being claimed, which is the exact
 harm this ADR is about. `--flavor <name>` does one; the default (or `--all`) does the set.
 
+The build then prunes old versions, and deleting a version puts the whole image back into
+`UPDATING` for a few seconds. So the build path re-reads the image after the prune and waits up
+to 5 minutes for `CREATED`/`UPDATED`; that read is the one the label guard sees. Only `UPDATING`
+is waited on: a failed, absent or unreadable image, or the timeout, fails the run before the next
+flavor, with or without `--skip-label`. `--publish-label-only` does not wait.
+
 **3. `npm run flavors:reconcile` — drift is a command.** Read-only by default: per flavor it
 prints catalog ∙ live allowlist ∙ ARN parameter ∙ **real image state**, and exits non-zero on
 drift. It is pinned to a deploy target (ADR-018/ADR-037) with no dry-run exemption, because an

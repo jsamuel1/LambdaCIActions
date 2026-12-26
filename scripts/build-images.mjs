@@ -14,6 +14,7 @@
  *      UPDATED instead (a rebuild adds a version) — see `--rebuild`.
  *   5. Poll `get-microvm-image` until state=CREATED/UPDATED; prune old versions (keep last N).
  *   6. Publish the resulting image ARN to SSM: <ssmPrefix>/config/image-arn-<flavor>.
+ *      Then wait (bounded) for the image to leave the `UPDATING` a prune puts it back into.
  *   7. ONLY THEN add the flavor's label to <ssmPrefix>/config/runner-labels (ADR-049).
  *
  * ## Step 7 is an ordering guarantee, not a convenience (ADR-049)
@@ -73,6 +74,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const MICROVM_DIR = path.join(REPO_ROOT, 'microvm');
 const KEEP_VERSIONS = 3;
+/** Bounds on the post-prune wait. Deleting a version takes seconds, not a build's minutes. */
+const SETTLE_TIMEOUT_SECONDS = 5 * 60;
+const SETTLE_POLL_SECONDS = 5;
 
 function parseArgs(argv) {
   const args = {};
@@ -294,6 +298,52 @@ function imageState(imageArn, reconcile) {
 }
 
 /**
+ * Why an image state is not usable. `undefined` (never read) and `null` (absent) are different
+ * diagnoses and the message must say which: "absent" sends an operator to rebuild an image that
+ * may be perfectly fine.
+ */
+function unusableReason(state, reconcile) {
+  return state === undefined
+    ? 'could NOT be read (credential or AWS CLI problem — the microVM API is separate ' +
+        'from SSM, and `lambda-microvms` needs aws >= 2.35.17)'
+    : `${state ?? 'absent'}, not a usable state (${[...reconcile.USABLE_IMAGE_STATES].join('/')})`;
+}
+
+/**
+ * Wait for a just-built image to be usable again after `pruneOldVersions`, and return the state
+ * that proved it. Deleting a version puts the whole image back into `UPDATING` for a few
+ * seconds, so the successful read in `pollUntilCreated` no longer describes it.
+ *
+ * Only `UPDATING` is waited on. A failed, absent or unreadable image throws at once, which stops
+ * a catalog run before the next flavor.
+ */
+function settleAfterPrune(flavor, imageArn, reconcile) {
+  const deadline = Date.now() + SETTLE_TIMEOUT_SECONDS * 1000;
+  for (;;) {
+    const state = imageState(imageArn, reconcile);
+    if (reconcile.mayClaimLabel({ imageArn, imageState: state })) return state;
+    if (state !== 'UPDATING') {
+      throw new Error(
+        `image ${imageArn} is ${unusableReason(state, reconcile)} after its build and prune.`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `image ${imageArn} was still UPDATING ${SETTLE_TIMEOUT_SECONDS}s after its build ` +
+          'succeeded and old versions were pruned (post-prune settle timeout, not a build ' +
+          'timeout). Its ARN is already published, so do not rebuild it' +
+          (SKIP_LABEL
+            ? '.'
+            : ': once it reads UPDATED, run `npm run build:images -- ' +
+              `--env ${ENV} --flavor ${flavor.name} --publish-label-only\`.`),
+      );
+    }
+    console.log(`  state=${state} (settling after prune)`);
+    spawnSync('sleep', [String(SETTLE_POLL_SECONDS)]);
+  }
+}
+
+/**
  * Add a flavor's label to the live claim allowlist — the SECOND half of the ordering contract
  * (ADR-049), and only ever after its image verifies.
  *
@@ -305,19 +355,15 @@ function imageState(imageArn, reconcile) {
  * Append-only and idempotent (`addRunnerLabel`), so it preserves non-catalog labels an
  * operator put there for a FlavorMap (`ubuntu-latest`, ADR-030) and rewrites nothing when the
  * label is already present.
+ *
+ * `state` is the caller's latest read of `imageArn`. The build path passes the read that ended
+ * its post-prune wait; a second read here could only reintroduce the race that wait closes.
  */
-function ensureLabel(flavor, imageArn, reconcile) {
-  const state = imageState(imageArn, reconcile);
+function ensureLabel(flavor, imageArn, state, reconcile) {
   if (!reconcile.mayClaimLabel({ imageArn, imageState: state })) {
-    // `undefined` and `null` both refuse, but they are different diagnoses and the message must
-    // say which: "absent" sends an operator to rebuild an image that may be perfectly fine.
-    const why =
-      state === undefined
-        ? 'could NOT be read (credential or AWS CLI problem — the microVM API is separate ' +
-          'from SSM, and `lambda-microvms` needs aws >= 2.35.17)'
-        : `${state ?? 'absent'}, not a usable state (${[...reconcile.USABLE_IMAGE_STATES].join('/')})`;
     throw new Error(
-      `refusing to add '${flavor.label}' to ${LABELS_PARAM}: image ${imageArn} is ${why}. ` +
+      `refusing to add '${flavor.label}' to ${LABELS_PARAM}: image ${imageArn} is ` +
+        `${unusableReason(state, reconcile)}. ` +
         'Label-before-image would make ingest claim jobs it cannot run (ADR-049).',
     );
   }
@@ -625,7 +671,7 @@ async function main() {
     }
     console.log(`\n=== flavor: ${flavor.name} (label publish only) ===`);
     console.log(`  published ARN: ${arn}`);
-    ensureLabel(flavor, arn, reconcile);
+    ensureLabel(flavor, arn, imageState(arn, reconcile), reconcile);
     console.log('\nDone.');
     return;
   }
@@ -660,6 +706,9 @@ async function main() {
   const results = {};
   for (const flavor of flavors) {
     results[flavor.name] = buildFlavor(flavor, ctx);
+    // Before the --skip-label branch: a run that does not touch the label must not report
+    // success for an image that failed after its prune either.
+    const state = settleAfterPrune(flavor, results[flavor.name], reconcile);
     // Label SECOND, and only for a verified image (ADR-049). A rebuild leaves the label in
     // place (`ensureLabel` is idempotent) — removing and re-adding it would open a window in
     // which live jobs stop being claimed.
@@ -669,7 +718,7 @@ async function main() {
           'unclaimable until you add it (`npm run flavors:reconcile` reports this as drift)',
       );
     } else {
-      ensureLabel(flavor, results[flavor.name], reconcile);
+      ensureLabel(flavor, results[flavor.name], state, reconcile);
     }
   }
 

@@ -141,6 +141,11 @@ image with no label leaves the job queued and still runnable by a GitHub-hosted 
 a label with no image makes ingest *claim* the job and then fail in provisioning, with the
 fallback already given away.
 
+Pruning old versions briefly puts the image back into `UPDATING`; the script waits up to 5
+minutes for it to clear. If that wait times out, the image is built and its ARN is published, so
+do not rebuild: once it reads `UPDATED`, run the same command with `--flavor <name>
+--publish-label-only`, then build any flavors the run had not reached.
+
 Other flags:
 
 | flag | effect |
