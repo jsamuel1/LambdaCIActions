@@ -341,17 +341,25 @@ test('the java tool-cache version dir uses - not + for the build separator', () 
   // separately assert the ARG's value, rather than on a literal folder name spliced into a path.
   const df = instructions('Dockerfile.java');
   assert.match(df, /ARG JDK_TOOLCACHE_NAME=Java_Temurin-Hotspot_jdk/);
-  assert.match(df, /\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_VERSION\}-\$\{JDK_BUILD\}\/arm64/);
+  assert.match(df, /\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_CACHE_VERSION\}\/aarch64/);
   assert.doesNotMatch(df, /\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_VERSION\}\+/);
   // The completion marker is a SIBLING of the arch dir; without it the entry is invisible.
   assert.match(
     df,
-    /touch \$\{RUNNER_TOOL_CACHE\}\/\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_VERSION\}-\$\{JDK_BUILD\}\/arm64\.complete/,
+    /touch \$\{RUNNER_TOOL_CACHE\}\/\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_CACHE_VERSION\}\/aarch64\.complete/,
   );
+  // Older setup-java versions look for `arm64`, current ones for `aarch64` (ADR-067).
+  assert.match(df, /ln -s aarch64 \S+\/\$\{JDK_CACHE_VERSION\}\/arm64 /);
+  assert.match(df, /touch \S+\/\$\{JDK_CACHE_VERSION\}\/arm64\.complete/);
+  // The folder must name the pinned release: 21.0.13.1+2 is stored as 21.0.13-100000002.
+  const [, version, build] = df.match(/ARG JDK_VERSION=(\S+)\nARG JDK_BUILD=(\d+)/) ?? [];
+  const [major, minor, patch, extra] = version.split('.');
+  const suffix = extra ? Number(extra) * 100_000_000 + Number(build) : build;
+  assert.ok(df.includes(`ARG JDK_CACHE_VERSION=${major}.${minor}.${patch}-${suffix}\n`));
   // JAVA_HOME must be derived from the same ARGs, so a version bump cannot leave it dangling.
   assert.match(
     df,
-    /ENV JAVA_HOME=\$\{RUNNER_TOOL_CACHE\}\/\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_VERSION\}-\$\{JDK_BUILD\}\/arm64/,
+    /ENV JAVA_HOME=\$\{RUNNER_TOOL_CACHE\}\/\$\{JDK_TOOLCACHE_NAME\}\/\$\{JDK_CACHE_VERSION\}\/aarch64/,
   );
 });
 
@@ -730,8 +738,8 @@ test('the flavor smoke workflow asserts the versions its images actually bake', 
 
   // java: both the folder name and the version directory come from ARGs.
   const toolcache = arg('java', 'JDK_TOOLCACHE_NAME');
-  const jdkDir = `${arg('java', 'JDK_VERSION')}-${arg('java', 'JDK_BUILD')}`;
-  const javaPaths = [...plain.matchAll(/(Java_[A-Za-z0-9_.-]+)\/([^/\s"']+)\/arm64/g)];
+  const jdkDir = arg('java', 'JDK_CACHE_VERSION');
+  const javaPaths = [...plain.matchAll(/(Java_[A-Za-z0-9_.-]+)\/([^/\s"']+)\/aarch64/g)];
   assert.ok(javaPaths.length > 0, 'the java smoke job must assert a concrete tool-cache path');
   for (const [, folder, version] of javaPaths) {
     assert.equal(folder, toolcache, `smoke asserts ${folder}, image bakes ${toolcache}`);

@@ -22,10 +22,10 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------------
-  # java — setup-java resolves ${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/<version>/arm64.
+  # java — setup-java resolves ${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/<version>/aarch64.
   # That folder is `Java_<installer-class>_<packageType>`, NOT the `distribution:` input
   # (temurin's installer is `super(`Temurin-${jvmImpl}`, ...)`) — see ADR-053.
-  # Dockerfile.java bakes 21.0.12+8 as the directory `21.0.12-8` (setup-java's `+`->`-`
+  # Dockerfile.java bakes 21.0.13.1+2 as the directory `21.0.13-100000002` (setup-java's `+`->`-`
   # normalisation), so `java-version: '21'` must be satisfiable by that entry.
   # ---------------------------------------------------------------------------------
   java:
@@ -44,8 +44,8 @@ jobs:
       - name: Prove the baked cache entry exists before setup-java runs
         run: |
           set -eux
-          ls -d "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.12-8/arm64"
-          test -f "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.12-8/arm64.complete"
+          ls -d "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.13-100000002/aarch64"
+          test -f "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.13-100000002/aarch64.complete"
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -53,18 +53,18 @@ jobs:
           java-version: '21'
 
       # A cache HIT leaves JAVA_HOME inside RUNNER_TOOL_CACHE at the baked entry. A download
-      # lands under the resolved upstream version instead (e.g. 21.0.12-8.0.LTS), so this is the
+      # lands under the resolved upstream version instead (e.g. 21.0.13-100000002.0.LTS), so this is the
       # load-bearing assertion — and it is what caught the original Java_temurin_jdk defect.
       - name: Assert setup-java hit the prebaked cache (no download)
         run: |
           set -eux
           echo "JAVA_HOME=${JAVA_HOME}"
           case "${JAVA_HOME}" in
-            "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.12-8/arm64") ;;
+            "${RUNNER_TOOL_CACHE}/Java_Temurin-Hotspot_jdk/21.0.13-100000002/aarch64") ;;
             *) echo "::error::JAVA_HOME is not the prebaked entry — setup-java downloaded a JDK"; exit 1 ;;
           esac
           java -version 2>&1 | tee /tmp/java-version
-          grep -q '21\.0\.12' /tmp/java-version
+          grep -qF '21.0.13.1' /tmp/java-version
 
       # Temurin flavors deliberately carry NO build-essential (published JARs only) —
       # asserted by test/image-content.test.mjs. Confirm that holds at runtime too.

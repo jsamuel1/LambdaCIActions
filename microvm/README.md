@@ -45,7 +45,8 @@ Gotchas (all three are silent failures — the job just re-downloads at full spe
 - **`toolName` is a case-sensitive path**: `Python`, `node`, `go`, `Java_Temurin-Hotspot_jdk`.
   Java's is the INSTALLER CLASS name (`Temurin-${jvmImpl}`), not the `distribution: temurin`
   input — `Java_temurin_jdk` is never scanned and produces a silent re-download every job.
-  Java's version dir uses `-` where the version uses `+` (`21.0.12-8`).
+  Java's version dir uses `-` where the version uses `+` (21.0.13.1+2 is `21.0.13-100000002`), and
+  its arch dir is `aarch64` in current setup-java but `arm64` in older versions (ADR-067).
 
 `python` installs via the upstream `setup.sh` inside the `actions/python-versions` tarball —
 the same artifact `setup-python` downloads — rather than hand-rolling the layout.

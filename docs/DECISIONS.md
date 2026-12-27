@@ -4742,3 +4742,18 @@ GitHub-hosted runner and hung on ours, and passed in 96 seconds with a reaper ar
 
 - `flavor-smoke.yml` checks on a real runner that an orphan disappears.
 - The images must be rebuilt for this to take effect.
+
+## ADR-067 — The baked JDK is stored under both `aarch64` and `arm64` (M6)
+
+**Decision**: `Dockerfile.java` stores the JDK in `<version>/aarch64` and links `<version>/arm64` to
+it, each with its own `.complete` marker. The JDK moves from 21.0.12+8 to 21.0.13.1+2.
+
+**Context**: current setup-java turns `arm64` into `aarch64` before it looks in the tool cache. The
+image had only `arm64`, so every Java job missed the cache and downloaded a JDK. The smoke check
+failed for that reason. The newer JDK release was not the cause: a cached 21.x satisfies `'21'`.
+
+**Consequences**:
+
+- Workflows on older setup-java versions still find `arm64`.
+- 21.0.13.1+2 has four numbers, which is not semver. setup-java stores it as `21.0.13-100000002`, so
+  that name has its own `ARG`, and a test keeps it in step with the release.
