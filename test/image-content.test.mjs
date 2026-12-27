@@ -418,7 +418,9 @@ test('every flavor Dockerfile bakes the run-hook server and exposes its port', (
   for (const flavor of catalog.flavors) {
     const df = instructions(flavor.dockerfile);
     assert.match(df, /COPY bootstrap\/run-hook\.mjs \$\{RUNNER_DIR\}\/run-hook\.mjs/, flavor.name);
-    assert.match(df, /ENTRYPOINT \["node", "\/opt\/actions-runner\/run-hook\.mjs"\]/, flavor.name);
+    // tini reaps orphans; node as PID 1 leaves them as zombies (ADR-066).
+    assert.match(df, /ENTRYPOINT \["\/usr\/bin\/tini", "-s", "--", "node", "\/opt\/actions-runner\/run-hook\.mjs"\]/, flavor.name);
+    assert.match(df, /^      ca-certificates .*\btini\b/m, flavor.name);
     assert.match(df, /EXPOSE 8080/, flavor.name);
   }
 });
