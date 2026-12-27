@@ -90,6 +90,20 @@ jobs:
           echo "runner_name=${RUNNER_NAME}"
           echo "run_id=${GITHUB_RUN_ID} job=${GITHUB_JOB}"
 
+      # ADR-066: an orphan must be reaped, not left as a zombie that still "exists".
+      - name: Assert orphaned processes are cleaned up
+        run: |
+          set -eu
+          (sleep 1 & echo $! > /tmp/orphan)
+          pid=$(cat /tmp/orphan)
+          kill -0 "$pid"
+          for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || { echo "orphan $pid is gone"; exit 0; }
+            sleep 0.5
+          done
+          grep -E '^(Name|State|PPid)' "/proc/$pid/status"
+          echo "::error::orphan $pid was never reaped"; exit 1
+
       - name: Prove the baked cache entry exists before setup-go runs
         run: |
           set -eux

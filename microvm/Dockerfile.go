@@ -33,7 +33,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # `awscli` is Ubuntu 26.04's apt package, aws-cli **v2**. See Dockerfile.base for why the
 # distro package is sufficient here and what to re-check before changing it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq zip unzip tar gzip sudo \
+      ca-certificates curl git jq zip unzip tar gzip sudo tini \
       libicu78 lsb-release awscli \
       # cgo needs a C toolchain; a Go job that imports anything cgo-backed fails without it.
       build-essential \
@@ -102,4 +102,7 @@ WORKDIR ${RUNNER_DIR}
 
 EXPOSE 8080
 # Entrypoint is the run-hook server; it blocks until /run then supervises the single job.
-ENTRYPOINT ["node", "/opt/actions-runner/run-hook.mjs"]
+# tini is the first process, because node does not clean up orphaned processes. Without
+# it they stay as zombies, and a job that waits for one to disappear hangs (ADR-066).
+# `-s` keeps this working if something else becomes PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "node", "/opt/actions-runner/run-hook.mjs"]

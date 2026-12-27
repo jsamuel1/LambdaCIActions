@@ -4722,3 +4722,23 @@ The scheduled check (v2):
   alarms 3 to 4 hours after it was due and clears on the next result. The 21-day window absorbs both.
 - A result recorded by hand restarts the 15-hour deadline, so one made less than 3 hours before a
   scheduled run can hide that run being missed.
+
+## ADR-066 — `tini` is the first process in every runner image (M6)
+
+**Decision**: every flavor starts `tini -s -- node run-hook.mjs` instead of `node run-hook.mjs`.
+
+**Context**: an orphaned process becomes a child of the first process, which must collect its exit
+status. Node does not do that for processes it did not start, so orphans stayed as zombies until the
+VM ended. A zombie still answers `kill -0`, so a job that waits for a stopped process to disappear
+waited forever. One private repo hit this on 2026-12-26: its tests pass in 5 minutes on a
+GitHub-hosted runner and hung on ours, and passed in 96 seconds with a reaper around `npm test`.
+
+**Alternatives rejected**:
+
+- _Reap in `run-hook.mjs`._ Node has no `waitpid`, so this needs a native module.
+- _Reap in each workflow._ Every repo would have to find the cause first.
+
+**Consequences**:
+
+- `flavor-smoke.yml` checks on a real runner that an orphan disappears.
+- The images must be rebuilt for this to take effect.

@@ -27,7 +27,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # v1 guest and do NOT describe this one: v2's arm64 snapshot-resumed cost is unmeasured until
 # the images are rebuilt. Changing the CLI or the base image again re-opens both checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq zip unzip tar gzip sudo \
+      ca-certificates curl git jq zip unzip tar gzip sudo tini \
       libicu78 lsb-release awscli \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
@@ -62,4 +62,7 @@ WORKDIR ${RUNNER_DIR}
 
 EXPOSE 8080
 # Entrypoint is the run-hook server; it blocks until /run then supervises the single job.
-ENTRYPOINT ["node", "/opt/actions-runner/run-hook.mjs"]
+# tini is the first process, because node does not clean up orphaned processes. Without
+# it they stay as zombies, and a job that waits for one to disappear hangs (ADR-066).
+# `-s` keeps this working if something else becomes PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "node", "/opt/actions-runner/run-hook.mjs"]
