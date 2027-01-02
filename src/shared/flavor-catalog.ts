@@ -116,6 +116,31 @@ export function customFlavorBaseNameError(base: unknown): string | undefined {
   return undefined;
 }
 
+/** The name prefix a custom image carries to say which installation it is for (ADR-069). */
+export function installationImagePrefix(installationId: number): string {
+  return `lca-${installationId}-`;
+}
+
+/**
+ * Why an installation may not use this image, or `undefined` when it may (ADR-069).
+ *
+ * Whoever creates an image chooses its name, so the name is the image owner's own statement of
+ * which installation it is for. The whole ARN is matched, so the prefix counts only at the start
+ * of the image name. Our built-in images are `lca-<env>-<flavor>` and never match.
+ */
+export function installationImageError(
+  imageArn: string | undefined,
+  installationId: number | undefined,
+): string | undefined {
+  if (!installationId) return 'the flavor names no installation, so its image cannot be checked';
+  const prefix = installationImagePrefix(installationId);
+  const name = /^arn:[a-z0-9-]+:lambda:[a-z0-9-]+:\d{12}:microvm-image[:/]([\w.-]+)$/.exec(
+    imageArn ?? '',
+  )?.[1];
+  if (name && name.startsWith(prefix) && name.length > prefix.length) return undefined;
+  return `imageArn must name an image made for this installation: its name must start with '${prefix}'`;
+}
+
 /**
  * Whether a composed custom flavor collides with a built-in (ADR-040 registration refusal).
  *

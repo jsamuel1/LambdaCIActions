@@ -278,6 +278,10 @@ look for `"msg": "rewrite no-op"` with `"status": "opened"`. If the reason inste
 delete the branch, that branch's rewrite is already merged (GitHub refuses a PR with no commits
 between base and head); delete it and re-request to re-plan from the default branch.
 
+**`"msg": "rewrite refused"` with `"status": "other-changes"`**: the rewrite branch holds something
+besides our `runs-on:` edits (the reason names the first file), for example a review fix. Merge or
+close its PR, delete the branch, and request the rewrite again.
+
 To revoke: untick the repo toggle (immediate), or redeploy without `-c rewrite=true`
 (deployment-wide), or remove the App permission (belt and braces).
 
@@ -767,7 +771,7 @@ concurrency (below) so nothing launches while the change propagates.
 aws ssm put-parameter --name /lca/<env>/config/runner-labels \
   --value 'lambda-ci-DISABLED' --type String --overwrite
 ```
-If the console is reachable and you are in `config/platform-admins`, the same change is a
+If the console is reachable and your numeric GitHub user id is in `config/platform-admins`, the same change is a
 **Settings → Runner labels** edit (mandatory impact preview, audited actor + timestamp,
 ADR-034). The SSM write above is the break-glass path for when the console is not available.
 Adopt-mode repos are **not** covered by that (they claim by hosted label, not by our label) —

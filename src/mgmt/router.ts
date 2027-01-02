@@ -82,8 +82,8 @@ export const ROUTES: readonly RouteDef[] = [
   { id: 'listFlavors', method: 'GET', template: '/api/flavors', authRequired: true },
   // Custom flavors (ADR-040/041). Installation-scoped: a custom flavor is visible only to the
   // installation that owns it, so every one of these carries `?installation=<id>` and is
-  // authorized with `canAdminInstallation` — NOT platform-admin, because a custom flavor is an
-  // installation's own resource, not environment-wide config like `runner-labels`.
+  // authorized with `canManageFlavors`: every repo in the installation can use the flavor, so
+  // admin on one repo is not enough (ADR-068).
   { id: 'registerFlavor', method: 'POST', template: '/api/flavors', authRequired: true },
   { id: 'deleteFlavor', method: 'DELETE', template: '/api/flavors/{name}', authRequired: true },
   // POST, not GET: it launches a real microVM and dispatches a workflow (it spends money).

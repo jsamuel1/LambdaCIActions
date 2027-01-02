@@ -172,7 +172,12 @@ function customRow(name, state, extra = {}) {
     ...extra,
   };
 }
-const scopedBody = (rows) => ({ flavors: rows, customFlavorsRead: 'ok', readiness: [] });
+const scopedBody = (rows, canManageFlavors = true) => ({
+  flavors: rows,
+  customFlavorsRead: 'ok',
+  canManageFlavors,
+  readiness: [],
+});
 
 // ---- DOM helpers -----------------------------------------------------------
 
@@ -230,7 +235,7 @@ async function type(placeholder, value) {
 }
 
 const NAME = 'gpu';
-const IMAGE = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:my-image';
+const IMAGE = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-<installation id>-my-image';
 async function fillForm(base = 'gpu', image = 'arn:aws:lambda:us-west-2:111111111111:microvm-image:img') {
   await type(NAME, base);
   await type(IMAGE, image);
@@ -243,6 +248,50 @@ const previewOk = (name) => ({
   rateIsEstimate: true,
   staticGate: { ok: true },
   note: 'static checks only',
+});
+
+// ---- 0. who may change flavors ----------------------------------------------
+
+test('someone who does not manage the flavors sees them without the controls', async () => {
+  const api = fakeApi(baseAuto);
+  const root = await mount();
+  await selectInstallation(1);
+  api.held('GET', '/api/flavors?installation=1').answer(scopedBody([customRow('custom-gpu', 'valid')], false));
+  await flush();
+  assert.match(text(), /custom-gpu/);
+  for (const label of ['Delete', 'Re-validate', 'Register', 'Check']) assert.equal(buttons(label).length, 0, label);
+  assert.match(text(), /managed by the account owner or a platform administrator/);
+  await act(async () => root.unmount());
+});
+
+test('a valid flavor that is not routable says so, with a reason for everyone', async () => {
+  const badges = () => [...document.querySelectorAll('.badge')].map((b) => b.textContent.trim());
+  const api = fakeApi(baseAuto);
+  const root = await mount();
+  await selectInstallation(1);
+  api.held('GET', '/api/flavors?installation=1').answer(
+    scopedBody([customRow('custom-gpu', 'valid', { routable: false })], false),
+  );
+  await flush();
+  assert.equal(badges().filter((b) => b === 'not routable').length, 2, 'both tables');
+  assert.ok(!badges().includes('valid'));
+  assert.match(text(), /image is not named for this installation/);
+
+  await selectInstallation(2);
+  api.held('GET', '/api/flavors?installation=2').answer(
+    scopedBody([
+      customRow('custom-gpu', 'valid', { routable: false, validationReason: "must start with 'lca-2-'" }),
+      customRow('custom-ok', 'valid'),
+      customRow('custom-new', 'pending'),
+    ]),
+  );
+  await flush();
+  assert.match(text(), /must start with 'lca-2-'/);
+  assert.doesNotMatch(text(), /image is not named for this installation/);
+  for (const [badge, n] of [['not routable', 2], ['valid', 2], ['pending', 2]]) {
+    assert.equal(badges().filter((b) => b === badge).length, n, badge);
+  }
+  await act(async () => root.unmount());
 });
 
 // ---- 1. scope binding -------------------------------------------------------

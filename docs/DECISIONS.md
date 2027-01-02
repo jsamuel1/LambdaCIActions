@@ -283,6 +283,15 @@ never match — they route label-only. The claim gate adds one DDB Query per cla
 webhook (single-digit ms, small partitions). Manual "re-scan" (spec 03) needs only an SQS
 send to the discovery queue — the M4 UI can reuse the same message shape.
 
+**Amended (scan limits)**: each file and each scan has fixed limits (spec 03 § Discovery has the
+numbers). js-yaml shares an aliased
+node, but the parser visits it once per use, so the limit is on the **expanded** size, measured
+with each shared node counted once. Aliases themselves stay allowed, because GitHub supports
+them. A file over a limit gets a `parseError` row, like malformed YAML, and the scan carries on.
+The stored YAML error is cut to 300 characters, because it can quote the file. A scan reads a fixed
+number of files and stops reading at a time limit inside the λ's timeout; the files it did not read
+get a `parseError` row that says so.
+
 ## ADR-018 — Deploy-target pin: `.env.local` required for all deploy-touching commands
 
 **Status**: accepted
@@ -611,7 +620,8 @@ bearer secret, so it is declared on `RunRecord` as such and must never be serial
 management-API response or the UI (AGENTS.md).
 
 ## ADR-022 — Operator auth: GitHub-OAuth-only with a stateless signed session (M4)
-**Status**: Accepted (v1) · resolves [spec 04](specs/04-web-ui.md) OQ-2
+**Status**: Accepted (v1) · resolves [spec 04](specs/04-web-ui.md) OQ-2 · amended by ADR-068
+(access is per repo and stored outside the cookie)
 **Context**: The console needs operator login and per-installation authorization. Spec 04
 left two options open: GitHub OAuth alone, or Cognito in front of it for session/token
 management. We also need an authorization source of truth — "may this user administer
@@ -1412,6 +1422,18 @@ re-scan rather than claiming no job needs a label. Pinned by `test/rewrite-pr-lo
   non-mutating probe (`getBranchSha`), and the branch is created only once there is at least one
   edit to commit. Both pinned by `test/rewrite-pr-lookup.test.mjs`.
 
+**Amended (branch contents)**: the PR body states that only `runs-on:` lines change, so the λ now
+**checks** that before it builds on an existing branch and again on the final tip before it opens
+the PR. The body names the commit that was checked. Against the point where the branch left the default branch, every changed file must be an
+existing workflow file, and every changed line a job's `runs-on:` line that reads exactly as the
+planner writes it. A branch with anything else is left alone and the outcome is `other-changes`,
+with the action to take; the repo screen states the same action, because the API only queues the
+request. We compare contents, because the contents are what the PR describes. We recommend GitHub's
+"Require approval of the most recent reviewable push" on the default branch. Merging the default branch into the rewrite branch still passes. The cost: once someone adds
+their own commits to the rewrite branch, later requests no longer update it. A unique branch name
+per request was the alternative; it would leave a branch behind for every click and lose the
+"second click updates the same PR" behaviour. Pinned by `test/rewrite-branch-contents.test.mjs`.
+
 ## ADR-032 — Custom metrics as EMF log lines, alarms bound to an env-only dimension set (M5)
 **Status**: Accepted (v1) · implements spec 05 § Observability
 **Context**: spec 05 names the platform metrics (`ProvisionLatency`, `ProvisionFailures`,
@@ -1710,7 +1732,8 @@ Three further consequences of that design, each pinned by a test:
   extra `GetParameter` per container per 30 s on the webhook path.
 
 ## ADR-035 — Platform-wide settings need their own fail-closed allow-list, not installation admin rights (M4)
-**Status**: Accepted (v1) · follows [ADR-022](#adr-022), [ADR-034](#adr-034)
+**Status**: Accepted (v1) · follows [ADR-022](#adr-022), [ADR-034](#adr-034) · amended by ADR-068
+(the list holds numeric user ids)
 **Context**: every existing authorization decision in the console derives from
 `canAdminInstallation` — GitHub's own answer to "may this person administer this installation"
 (ADR-022). That is the right question for repo config, and it deliberately avoids interpreting
@@ -2981,6 +3004,15 @@ stays available as a later optimisation.
   resolver is only date-bounded because the route passes the run's `createdAt`, and dropping
   that argument would leave every logs test green while silently degrading resolution to the
   recency fallback — which cannot find a finished run's stream.
+
+**Amended (lookup by full name)**: the scans above depend on how many other streams the shared
+group holds, so the row now carries what the name needs. `RunMicrovm` returns the image version;
+Provision stores it as `provisionedImageVersion` with the launch stamp, and the ADR-061 repair
+copies it to `attributedImageVersion` on the row of the job that really got the VM. With the
+launch time that gives the whole name, and the reader asks for exactly that stream: one
+`DescribeLogStreams` call, or two within an hour of midnight UTC, in a group of any size. An exact
+match also comes before any other stream whose name contains the id. Rows written earlier use the
+scans, which also stay as a smaller backstop (5 calls) in case the service changes its name format.
 
 ---
 
@@ -4549,7 +4581,13 @@ entry aged out of the listing.
    microVM quota live jobs are using — and at most 15 GitHub reads. Per job: at most
    `MAX_JOB_REQUEUES` (3) automatic replacements ever, and never two inside one grace period; both
    are **conditions on the write** (`requeueCount`, `requeuedAt`), not sweep-local state, so a
-   crashed sweep or a concurrent writer cannot double-provision. Oldest row first, because GitHub
+   crashed sweep or a concurrent writer cannot double-provision. Installations **take turns**
+   within those caps, starting from a different one each sweep, and a failed GitHub read or row
+   reset ends only that installation's part of the sweep: tokens, access and rate limits are all
+   per installation. A job that GitHub does not list as queued is recorded on its row
+   (`notQueuedAt`): the row rests for an hour, and rows not checked before come ahead of it. The
+   `timed_out` rows are read newest first for as long as their jobs could still be queued at GitHub
+   (24 hours), at most 1,000 rows. Then, within an installation, oldest row first, because GitHub
    assigns a new runner to the oldest matching queued job anyway — each replacement VM is most
    likely to be handed the very job it was minted for.
 5. **Never while any of the row's VMs is live.** Requeue is refused while `microvmId` OR
@@ -4757,3 +4795,92 @@ failed for that reason. The newer JDK release was not the cause: a cached 21.x s
 - Workflows on older setup-java versions still find `arm64`.
 - 21.0.13.1+2 has four numbers, which is not semver. setup-java stores it as `21.0.13-100000002`, so
   that name has its own `ARG`, and a test keeps it in step with the release.
+
+## ADR-068 — The console authorizes per repository, from GitHub's own permissions (M6)
+
+**Status**: Accepted · amends ADR-022, 025, 031, 035, 040, 043 and 052
+
+**Decision**: what a person may see and change in the console follows their GitHub permission on each
+repository.
+
+1. At sign-in the callback reads `/user/installations` and, for each,
+   `/user/installations/{id}/repositories`. It stores the result in one row per person
+   (`GRANT#<userId>` / `GRANT`) for 8 hours, then discards the GitHub token as before.
+2. Every request reads that row. The cookie only says who the person is. A later sign-in replaces
+   the row, so it applies to all of their open sessions. No usable row means signing in again.
+3. There are two levels. `pull` shows a repo's settings, workflows, runs, logs, unclaimed jobs and
+   reports. `admin` is needed to change anything, as for the repo's own settings on
+   GitHub.
+4. Every check uses the installation id and the repo id together, including for stored runs and
+   workflow analyses. A repo keeps its id when it moves to another installation, so each
+   installation sees what was recorded under it. Ingest, Provision and the rewrite λ read analyses
+   the same way. A repo can also be renamed, so Discovery and the rewrite λ ask GitHub for the repo
+   **by its id** and use the name in the answer; Discovery stores that name on the repo row.
+   Discovery stores analyses only for the installation the repo is in now.
+5. Custom flavors can be used by every repo in the installation. They are managed by the owner of a
+   personal account, or by a platform admin who has access to the installation. Others see them
+   without the image ARN and the validation reason.
+6. `config/platform-admins` holds numeric GitHub user ids, read by the same parser as
+   `config/console-user-ids` (the list of who may use the console at all). An entry that is not an
+   id, such as a login, makes the whole list authorize nobody.
+7. If GitHub's answer is incomplete, sign-in answers 503 and stores nothing. An installation that is
+   suspended, or that GitHub answers 403 or 404 for, is kept with no repos.
+
+A repo the person cannot read answers 404, the same as one that does not exist, and a list filtered
+to it is one empty page. A repo they can read but not administer answers 403 to a change.
+
+Every request other than a GET that carries an `Origin` header must name the console's own origin
+(`PUBLIC_ORIGIN`), or it answers 403. Clients that are not browsers send no `Origin`.
+
+**Context**: the console manages repos one at a time, and GitHub reports each person's permission per
+repo. A person can have different permissions on repos in one installation.
+
+**Alternatives rejected**:
+
+- _Grants in the cookie._ The list does not fit for an account with many repos.
+- _Keep the user token and ask GitHub on each request._ It means storing a token that works outside
+  the console, and a GitHub call on every poll.
+- _Ask for the person's organization role to decide who manages flavors._ It probably needs another
+  App permission. This was not confirmed.
+- _Treat `enabled=false` as "left the installation"._ It is also the operator's own switch, so they
+  could not switch a repo on again.
+
+**Consequences**:
+
+- No IAM change: the Mgmt role's `UpdateItem` covers the grant row, and the table's TTL removes it.
+- Changes on GitHub, including new repos, appear at the next sign-in, at most 8 hours later. Taking
+  someone off `console-user-ids` still ends their access within 5 minutes.
+- Repos removed from the installation, or public ones the person has no explicit permission on, are
+  not shown. After a reinstall under a new installation id, older history is not shown.
+- The pagination cursor (ADR-052) is still bound to the installations, not to the repos. Each page is
+  filtered by the current grants, so a cursor never returns more than they allow.
+- Dashboard counts stay platform-wide (spec 04).
+
+## ADR-069 — A custom image is named for the installation that uses it (M6)
+
+**Decision**: a custom flavor may use an image only when the image name starts with
+`lca-<installationId>-`, where the id is the flavor's own installation. Extends ADR-040.
+
+The rule is one pure function, `installationImageError` in `src/shared/flavor-catalog.ts`. It runs at
+registration, preview and repoint, in the static gate, in catalog composition (so also at claim
+time), and before every launch.
+
+**Context**: a custom flavor belongs to one installation (ADR-040), and so does its image. Whoever
+creates an image chooses its name, so the name says which installation it is for.
+
+**Alternatives rejected**:
+
+- _A tag on the image._ It needs another read and permission on the launch path, and an image in
+  another account may not let us read its tags.
+- _A list of allowed accounts per installation._ Images for several installations can be in one
+  account, so the account does not separate them.
+- _A role per installation._ Each tenant would need a role set up before its first custom flavor.
+
+**Consequences**:
+
+- In the platform's account, only operators may create images, and they must choose the name for the
+  right installation.
+- The rule applies to every launch. A `valid` flavor whose image has another name is not routable.
+  The console shows why, and the refused job's reason points there. Build the image under the new name, then repoint the flavor.
+- Two installations that want the same image each need their own copy.
+- Built-in images (`lca-<env>-<flavor>`) cannot be used as custom images.

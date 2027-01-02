@@ -56,10 +56,15 @@ export async function putWorkflowAnalysis(record: WorkflowAnalysisRecord): Promi
 }
 
 /**
- * List every stored workflow analysis for a repo (Ingest compat gate, Provision signals,
- * M4 UI). A repo has at most a few dozen workflow files — a single Query page suffices.
+ * List the workflow analyses of a repo that were scanned under this installation (Ingest compat
+ * gate, Provision signals, Rewrite, M4 UI). A repo keeps its id when it moves, so its partition can
+ * hold rows from an earlier installation. A repo has at most a few dozen workflow files — a single
+ * Query page suffices.
  */
-export async function listWorkflowAnalyses(repoId: number): Promise<WorkflowAnalysisRecord[]> {
+export async function listWorkflowAnalyses(
+  installationId: number,
+  repoId: number,
+): Promise<WorkflowAnalysisRecord[]> {
   const res = await requireDoc().send(
     new QueryCommand({
       TableName: TABLE,
@@ -67,5 +72,6 @@ export async function listWorkflowAnalyses(repoId: number): Promise<WorkflowAnal
       ExpressionAttributeValues: { ':pk': workflowPk(repoId), ':wf': 'WF#' },
     }),
   );
-  return (res.Items ?? []) as unknown as WorkflowAnalysisRecord[];
+  const all = (res.Items ?? []) as unknown as WorkflowAnalysisRecord[];
+  return all.filter((a) => a.installationId === installationId);
 }

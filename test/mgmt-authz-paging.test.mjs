@@ -9,13 +9,14 @@
 // These tests exercise the same pure helpers the handler uses.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { canAdminInstallation } from '../dist/src/mgmt/session.js';
+import { canReadRepo } from '../dist/src/mgmt/session.js';
 import { collectVisible, MAX_FILTER_PAGES } from '../dist/src/mgmt/paging.js';
 import { buildHealth, sortRunsNewestFirst } from '../dist/src/mgmt/views.js';
 
 const session = {
+  userId: 42,
   login: 'operator',
-  installations: [{ installationId: 11, accountLogin: 'mine' }],
+  installations: [{ installationId: 11, accountLogin: 'mine', read: [101, 102, 103, 104, 105] }],
   iat: 0,
   exp: 2 ** 40,
 };
@@ -34,7 +35,7 @@ function run(i, installationId, createdAt = '2026-07-01T00:00:00.000Z') {
   };
 }
 
-const visible = (runs) => runs.filter((r) => canAdminInstallation(session, r.installationId));
+const visible = (runs) => runs.filter((r) => canReadRepo(session, r.installationId, r.repoId));
 
 test('a page of foreign runs keeps paging instead of returning empty', async () => {
   const pages = [
@@ -180,4 +181,8 @@ test('a foreign run and a missing run are indistinguishable (404, no existence o
   assert.deepEqual(foreign.reply.body, missing.reply.body, 'bodies must not differ either');
   const mine = gateRunRecord(session, run(1, 11));
   assert.ok('record' in mine);
+  // The same installation, but a repo this person may not read.
+  const other = gateRunRecord(session, run(9, 11));
+  assert.ok('reply' in other);
+  assert.deepEqual(other.reply, missing.reply);
 });

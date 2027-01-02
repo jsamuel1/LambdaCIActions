@@ -409,6 +409,8 @@ export async function stampMicrovmId(input: {
   runnerName?: string;
   /** Flavor of this launched VM; persisted in the same fenced write as its identity. */
   flavor?: string;
+  /** Image version of this launched VM. */
+  imageVersion?: string;
 }): Promise<boolean> {
   const key = { pk: runPk(input.repoId, input.runId, input.jobId), sk: RUN_SK };
   const stamp = buildStampUpdate(
@@ -416,6 +418,8 @@ export async function stampMicrovmId(input: {
     input.hookTokenHash,
     input.flavor,
     input.runnerName,
+    new Date(),
+    input.imageVersion,
   );
   try {
     await requireDoc().send(
@@ -440,6 +444,8 @@ export async function stampMicrovmId(input: {
     input.hookTokenHash,
     input.flavor,
     input.runnerName,
+    new Date(),
+    input.imageVersion,
   );
   try {
     await requireDoc().send(
@@ -471,6 +477,7 @@ function buildLaunchStampParts(
   runnerName: string | undefined,
   now: Date,
   includeRanVm: boolean,
+  imageVersion: string | undefined,
 ): { setParts: string[]; values: Record<string, unknown> } {
   const setParts = [
     ...(includeRanVm ? ['microvmId = if_not_exists(microvmId, :mid)'] : []),
@@ -497,6 +504,12 @@ function buildLaunchStampParts(
     );
     values[':runnerName'] = runnerName;
   }
+  if (imageVersion !== undefined) {
+    setParts.push(
+      'provisionedImageVersion = if_not_exists(provisionedImageVersion, :imageVersion)',
+    );
+    values[':imageVersion'] = imageVersion;
+  }
   if (hookTokenHash) {
     setParts.push('hookTokenHash = :hth');
     values[':hth'] = hookTokenHash;
@@ -518,6 +531,7 @@ export function buildStampUpdate(
   flavor?: string,
   runnerName?: string,
   now: Date = new Date(),
+  imageVersion?: string,
 ): StampUpdate {
   const { setParts, values } = buildLaunchStampParts(
     microvmId,
@@ -526,6 +540,7 @@ export function buildStampUpdate(
     runnerName,
     now,
     true,
+    imageVersion,
   );
   return {
     updateExpression: `SET ${setParts.join(', ')}`,
@@ -541,6 +556,7 @@ export function buildProtectedStampUpdate(
   flavor?: string,
   runnerName?: string,
   now: Date = new Date(),
+  imageVersion?: string,
 ): StampUpdate {
   const { setParts, values } = buildLaunchStampParts(
     microvmId,
@@ -549,6 +565,7 @@ export function buildProtectedStampUpdate(
     runnerName,
     now,
     false,
+    imageVersion,
   );
   return {
     updateExpression: `SET ${setParts.join(', ')}`,
@@ -571,6 +588,8 @@ export interface AttributeMicrovmInput {
   microvmId: string;
   /** Flavor the VM was launched as — without it the run cannot be priced at all. */
   flavor?: string;
+  /** Image version the VM runs, for its log stream name (ADR-048). */
+  imageVersion?: string;
   /** The job the VM was provisioned for. */
   attributedFrom: { runId: number; jobId: number };
   /** Immutable launch clock copied from `provisionedAt` (legacy fallback: `runningAt`). */
@@ -620,6 +639,10 @@ export function buildAttributeUpdate(
   if (input.flavor !== undefined) {
     setParts.push('flavor = :flavor');
     values[':flavor'] = input.flavor;
+  }
+  if (input.imageVersion !== undefined) {
+    setParts.push('attributedImageVersion = :iv');
+    values[':iv'] = input.imageVersion;
   }
   if (input.runningAt !== undefined) {
     setParts.push('runningAt = :ra');
@@ -891,8 +914,8 @@ export interface RequeueRunInput {
  *
  * What is cleared, and why:
  *   - launch identity (`microvmId`, `provisionedMicrovmId`, `provisionedAt`,
- *     `provisionedRunnerName`, `provisionedFlavor`, `hookTokenHash`) — REMOVEd. Every launch
- *     prerequisite in Provision is fenced on these being ABSENT, and `stampMicrovmId` only fills
+ *     `provisionedRunnerName`, `provisionedFlavor`, `provisionedImageVersion`, `hookTokenHash`)
+ *     — REMOVEd. Every launch prerequisite in Provision is fenced on these being ABSENT, and `stampMicrovmId` only fills
  *     absences, so a stale id left behind would both refuse the new launch and mis-attribute the
  *     new VM. The caller MUST have verified none of these name a live VM first: clearing
  *     `provisionedMicrovmId`/`hookTokenHash` while that VM is alive would orphan its brokered
@@ -947,10 +970,12 @@ export function buildRequeueUpdate(
     'provisionedAt',
     'provisionedRunnerName',
     'provisionedFlavor',
+    'provisionedImageVersion',
     'hookTokenHash',
     'runningAt',
     'reassignedTo',
     'reassignedAt',
+    'notQueuedAt',
     '#ttl',
   ];
   const condition =
@@ -988,6 +1013,29 @@ export async function requeueRunForReprovision(input: RequeueRunInput): Promise<
   } catch (err) {
     if (isConditionalFailed(err)) return false;
     throw err;
+  }
+}
+
+/**
+ * Record that GitHub does not list this job as queued (ADR-063), so the reconciler looks at other
+ * rows first. `updatedAt` stays as it is: the run itself did not change.
+ */
+export async function markNotQueued(
+  run: Pick<RunRecord, 'repoId' | 'runId' | 'jobId'>,
+  now: Date = new Date(),
+): Promise<void> {
+  try {
+    await requireDoc().send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { pk: runPk(run.repoId, run.runId, run.jobId), sk: RUN_SK },
+        UpdateExpression: 'SET notQueuedAt = :now',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':now': now.toISOString() },
+      }),
+    );
+  } catch (err) {
+    if (!isConditionalFailed(err)) throw err; // the row aged out in the meantime
   }
 }
 

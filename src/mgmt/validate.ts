@@ -1,5 +1,5 @@
 import { flavorNames } from './views.js';
-import { customFlavorBaseNameError } from '../shared/flavor-catalog.js';
+import { customFlavorBaseNameError, installationImageError } from '../shared/flavor-catalog.js';
 import { KNOWN_CAPABILITIES, areCapabilitiesKnown } from '../provision/flavor.js';
 import { MIN_MEMORY_MB, DEFAULT_MAX_MEMORY_MB } from '../flavorval/validate-core.js';
 import type { RegisterFlavorInput } from '../shared/flavor-store.js';
@@ -645,9 +645,9 @@ const NUMBER_WORDS = [
  * Whether a string looks like a microVM image ARN.
  *
  * Accepts the service's real `microvm-image:<name>` ARN form plus the slash form accepted by
- * generic ARN tooling. The delimiter is not the security boundary: `getMicroVMImageState` verifies
- * existence and readability during the static gate. Keeping this check structural rejects obvious
- * junk before that live probe without refusing valid service output.
+ * generic ARN tooling. This check is structural only: `installationImageError` decides whether the
+ * installation may use the image (ADR-069), and `getMicroVMImageState` verifies existence and
+ * readability during the static gate.
  *
  * Length-capped as well as shape-checked: the ARN is persisted on the flavor row, and an unbounded
  * one would break the single-page `listCustomFlavors` invariant — see {@link MAX_IMAGE_ARN_LENGTH}.
@@ -662,6 +662,7 @@ export function isMicrovmImageArn(arn: string): boolean {
 /** Validate a `POST /api/flavors/{name}/revalidate` body (optionally repointing the image). */
 export function validateRevalidateBody(
   input: unknown,
+  installationId: number,
 ): ValidationResult<{ imageArn?: string }> {
   if (input === undefined || input === null) return { ok: true, value: {} };
   if (!isPlainObject(input)) return { ok: false, errors: ['body must be a JSON object'] };
@@ -673,7 +674,11 @@ export function validateRevalidateBody(
   if (input.imageArn !== undefined) {
     const arn = typeof input.imageArn === 'string' ? input.imageArn.trim() : '';
     if (!arn || !isMicrovmImageArn(arn)) errors.push('imageArn must be a microVM image ARN');
-    else imageArn = arn;
+    else {
+      const imageError = installationImageError(arn, installationId);
+      if (imageError) errors.push(imageError);
+      else imageArn = arn;
+    }
   }
   return errors.length ? { ok: false, errors } : { ok: true, value: imageArn ? { imageArn } : {} };
 }

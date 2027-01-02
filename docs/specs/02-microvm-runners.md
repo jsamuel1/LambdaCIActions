@@ -289,7 +289,7 @@ workflow_job in_progress|completed  {run_id, job_id, runner_name}
 ```
 
 Two identity families move together: `microvmId` / `flavor` / `runningAt` describe VM that ran
-this job; `provisionedMicrovmId` / `provisionedFlavor` / `provisionedAt` describe VM launched under
+this job; `provisionedMicrovmId` / `provisionedFlavor` / `provisionedImageVersion` / `provisionedAt` describe VM launched under
 this row's ref. Brokered self-terminate resolves provisioned id. Provision's late stamp/status and
 stale SQS redelivery are fenced once assignment evidence exists. Reassignment chains can therefore
 record both directions without erasing genuine assigned compute; audit-only history is separate
@@ -306,7 +306,7 @@ row's `reason` fall back to asking for a manual cancel + re-run.
 
 - **Per-runner cap**: `MAX_RUNNER_LIFETIME` (default well under 8h) enforced by the runner itself and by the Reaper.
 - **Reaper λ** (EventBridge schedule): lists live microVMs (no tags on the GA API — correlates by the run store's persisted `microvmId`, ADR-015; TERMINATED/TERMINATING entries the listing still shows are filtered out of the live set, ADR-063); terminates any past cap; closes `Run` rows with no live microVM (`timed_out`/`orphaned`). Backstop only — the primary teardown is the hook's self-terminate (ADR-019). The same tick releases custom-flavor validation claims whose lease expired (a smoke run that wrote no verdict) back to `pending` with a durable restart marker, and (re)sends any owed validation run no claim has taken up yet — so a refused or dropped invoke is retried on a later tick. Capped at 3 consecutive automatic recoveries of runs that died, and 3 accepted sends that never started a run; past either cap the row stays `pending` with a reason asking for a re-validate (ADR-041).
-- **Queue reconciler** (ADR-063): the same tick re-provisions **stranded queued jobs** — ingest is webhook-one-shot, so a job whose microVM died without taking it (or whose runner GitHub handed to another job, ADR-061) would otherwise stay queued at GitHub forever. Candidates are run rows in `queued`/`timed_out` (never `failed` — those are deterministic refusals) past `REQUEUE_GRACE_MS` (default 10 min) with none of their VMs live; each is confirmed still `queued` via `GET /actions/jobs/{job_id}` (App installation token), then reset by one guarded write (launch identity, `reassignedTo`, terminal `ttl` cleared; `requeuedAt`/`requeueCount` stamped) and re-enqueued onto the ordinary provisioning queue under Ingest's dedupe key. Capped at 5 replacements per sweep (`MAX_REQUEUES_PER_SWEEP`) and 3 per job ever; each emits `RequeuedJobs`. Past the per-job cap the 45-minute close below is final and cancel + re-run is the manual remedy.
+- **Queue reconciler** (ADR-063): the same tick re-provisions **stranded queued jobs** — ingest is webhook-one-shot, so a job whose microVM died without taking it (or whose runner GitHub handed to another job, ADR-061) would otherwise stay queued at GitHub forever. Candidates are run rows in `queued`/`timed_out` (never `failed` — those are deterministic refusals) past `REQUEUE_GRACE_MS` (default 10 min) with none of their VMs live; each is confirmed still `queued` via `GET /actions/jobs/{job_id}` (App installation token), then reset by one guarded write (launch identity, `reassignedTo`, terminal `ttl` cleared; `requeuedAt`/`requeueCount` stamped) and re-enqueued onto the ordinary provisioning queue under Ingest's dedupe key. Capped at 5 replacements per sweep (`MAX_REQUEUES_PER_SWEEP`) and 3 per job ever; installations take turns within the cap, and a GitHub failure for one leaves the others' turns unchanged; a job GitHub does not list as queued rests for an hour (`notQueuedAt`), and rows not checked before come first; each emits `RequeuedJobs`. Past the per-job cap the 45-minute close below is final and cancel + re-run is the manual remedy.
 - **Stuck-queue signal**: `Run` in `provisioning` beyond threshold ⇒ UI health warning (likely a quota wall — see [05](05-infrastructure.md)).
 - **Released after a microVM reassignment** (ADR-054): current `reassignedTo` release state while `queued`/`provisioning` is waiting on GitHub, not capacity. Normally recovered by the queue reconciler at ~10 min; the 45m close (anchored to immutable `reassignedAt`, not later metadata writes) remains the last backstop. Audit-only chain history cannot trigger this branch.
 
@@ -341,6 +341,12 @@ bounds-checked (against a fixed sanity ceiling today — the region's live micro
 read) and the derived per-minute rate is surfaced before save via a no-write preview
 endpoint; per ADR-038 that rate is an **estimate** for the requested shape and `vcpu` is descriptive,
 so a description advertising a vCPU shape is refused.
+
+The image must be **named for the installation that uses it** (ADR-069): `lca-<installationId>-<name>`,
+for example `lca-12345678-gpu-builder`. Registration, preview and repoint refuse any other name, the
+static gate checks it again, and so do catalog composition and every launch. A `valid` flavor whose
+image has another name is shown as not routable, with the reason. To bring such a flavor back, build
+the image again under the right name and repoint the flavor to it.
 
 A custom flavor is **not routable until it has demonstrably run a job** (ADR-041):
 `pending → validating → valid | invalid(reason)`, and only `valid` flavors are selectable in a

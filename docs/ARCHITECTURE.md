@@ -207,7 +207,7 @@ the platform's newest subsystem.
 | Config + run store | DynamoDB | Installations, repos, workflows, flavor maps, run records |
 | Web UI | S3 (OAC) + CloudFront (SPA) | Operator console; same distribution fronts the API (ADR-024). Vanity alias + A/AAAA Route53 records when a console domain is configured (ADR-036) |
 | Console cert | ACM (**us-east-1**) | Viewer certificate for the vanity hostname — CloudFront accepts no other region. Only exists on the vanity-domain path (ADR-036) |
-| Auth | GitHub OAuth + signed session cookie | UI login scoped to installations the user can admin (ADR-022) |
+| Auth | GitHub OAuth + signed session cookie | What a person sees and changes follows their GitHub permission on each repo (ADR-022, ADR-068) |
 | Secrets | SSM Parameter Store (SecureString) | App private key, webhook secret, OAuth client secret |
 
 ## Request flows
@@ -282,7 +282,7 @@ copying log bodies into DynamoDB.
 - **GitHub App**: private key in SSM SecureString; short-lived installation tokens minted per provisioning; JIT runner tokens are single-use.
 - **Least privilege**: Provision λ launches/terminates microVMs scoped to the account/region (the GA API cannot scope by VM — ADR-015); Mgmt API λ scoped to config tables; no Lambda has the App key except those that must mint tokens.
 - **No ambient authority in the runner** (ADR-021): the execution role stamped on a microVM holds only its own log group plus `lambda:InvokeFunction` on the hook broker λ — no DynamoDB, no `TerminateMicrovm`. A VM authenticates to the broker with a per-run capability token, the broker derives the run key from the token-bound ref, and no `microvmId` ever reaches the guest. Untrusted workflow code therefore cannot read another run's row or kill another tenant's job. `test/exec-role-iam.test.mjs` asserts this against the synthesized template.
-- **UI auth**: GitHub OAuth; a user sees only installations they can admin on GitHub. Optional Cognito layer for session mgmt.
+- **UI auth**: GitHub OAuth; a user sees only repos they can read on GitHub, and changes only those they administer (ADR-068). Optional Cognito layer for session mgmt.
 - **Runner isolation**: single-use microVM per job; no runner reuse ⇒ no cross-job leakage. Optional VPC attachment with egress filtering for jobs touching private resources.
 - **Secrets never in code/CFN**: SecureStrings are created out-of-band and only *referenced* by CDK (CloudFormation cannot create SecureStrings).
 - **We hold no customer CI secrets today.** GitHub injects them into a job we never see inside; every

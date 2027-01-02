@@ -36,13 +36,30 @@ function ReadinessBadge({ r }: { r?: FlavorReadiness }): React.JSX.Element {
   );
 }
 
+/** Why a `valid` flavor is not routable (ADR-069), for people the API gives no exact reason. */
+const NOT_ROUTABLE_REASON =
+  'The image is not named for this installation. Whoever manages the flavors can repoint it.';
+
 /**
  * Validation state of a custom flavor (ADR-041).
  *
  * `pending` and `validating` are deliberately NOT rendered as warnings: neither is a defect, and
  * neither is routable. Only `invalid` is a verdict against the image, and only `valid` is proof.
  */
-function ValidationBadge({ state }: { state: FlavorValidationState }): React.JSX.Element {
+function ValidationBadge({
+  state,
+  routable,
+}: {
+  state: FlavorValidationState;
+  routable: boolean | undefined;
+}): React.JSX.Element {
+  if (state === 'valid' && routable === false) {
+    return (
+      <span className="badge block" title={NOT_ROUTABLE_REASON}>
+        not routable
+      </span>
+    );
+  }
   switch (state) {
     case 'valid':
       return (
@@ -249,9 +266,12 @@ function RegisterFlavorForm({
           <input
             value={form.imageArn}
             onChange={(e) => set('imageArn', e.target.value)}
-            placeholder="arn:aws:lambda:us-west-2:123456789012:microvm-image:my-image"
+            placeholder="arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-<installation id>-my-image"
             autoComplete="off"
           />
+          <span className="muted tight">
+            The image name must start with <code>lca-{installationId}-</code>.
+          </span>
         </label>
         <label className="field">
           <span>Memory (MiB)</span>
@@ -620,7 +640,12 @@ export function Flavors(): React.JSX.Element {
   const notRunnable = readiness.filter((r) => !r.runnable);
   const rows = data.flavors;
   const custom = rows.filter((f) => f.custom);
-  const scoped = data as { customFlavorsRead?: 'ok' | 'degraded'; smokeWorkflow?: string };
+  const scoped = data as {
+    customFlavorsRead?: 'ok' | 'degraded';
+    canManageFlavors?: boolean;
+    smokeWorkflow?: string;
+  };
+  const canManage = scoped.canManageFlavors === true;
   const degraded = scoped.customFlavorsRead === 'degraded';
   const smokeWorkflow =
     (smokeWorkflowFromRegister && smokeWorkflowFromRegister.installationId === scope
@@ -712,7 +737,7 @@ export function Flavors(): React.JSX.Element {
                       // image/allowlist reconciliation: its image lives on its own row rather than
                       // in this environment's `image-arn-*` namespace, so reconciling it there
                       // would report `imageMissing` for an image that is fine.
-                      <ValidationBadge state={f.validationState ?? 'pending'} />
+                      <ValidationBadge state={f.validationState ?? 'pending'} routable={f.routable} />
                     ) : (
                       <>
                         <ReadinessBadge r={r} />
@@ -732,7 +757,8 @@ export function Flavors(): React.JSX.Element {
           flavor needs BOTH a published image and its routing label in{' '}
           <code>/lca/&lt;env&gt;/config/runner-labels</code>, which the claim gate consults before
           routing ever runs. A <strong>custom</strong> flavor instead shows its ADR-041 validation
-          state — only <code>valid</code> is routable.
+          state — only <code>valid</code> is routable, and only with an image named for the
+          installation (ADR-069).
         </p>
         <p className="muted">
           &dagger; vCPU is indicative only — the microVM API accepts a memory request
@@ -762,19 +788,30 @@ export function Flavors(): React.JSX.Element {
                     <div className="muted">{f.label}</div>
                   </td>
                   <td>
-                    <ValidationBadge state={f.validationState ?? 'pending'} />
+                    <ValidationBadge state={f.validationState ?? 'pending'} routable={f.routable} />
                   </td>
-                  <td>{f.validationReason ?? <span className="muted">—</span>}</td>
+                  <td>
+                    {f.validationReason ??
+                      (f.validationState === 'valid' && f.routable === false ? (
+                        NOT_ROUTABLE_REASON
+                      ) : (
+                        <span className="muted">—</span>
+                      ))}
+                  </td>
                   <td>
                     <code>{f.imageArn ?? '—'}</code>
                   </td>
                   <td>
-                    <CustomFlavorActions
-                      installationId={scope}
-                      installationLabel={installationLabel(installs.data?.installations, scope)}
-                      flavor={f}
-                      onChanged={reload}
-                    />
+                    {canManage ? (
+                      <CustomFlavorActions
+                        installationId={scope}
+                        installationLabel={installationLabel(installs.data?.installations, scope)}
+                        flavor={f}
+                        onChanged={reload}
+                      />
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -788,7 +825,12 @@ export function Flavors(): React.JSX.Element {
         </div>
       )}
 
-      {scope !== undefined && (
+      {scope !== undefined && !canManage && (
+        <p className="muted">
+          Flavors here are managed by the account owner or a platform administrator.
+        </p>
+      )}
+      {scope !== undefined && canManage && (
         <RegisterFlavorForm
           key={scope}
           installationId={scope}

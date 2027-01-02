@@ -54,6 +54,8 @@ export interface LaunchResult {
   microvmId: string;
   state: string;
   endpoint: string;
+  /** Image version the VM runs; part of its log stream name (ADR-048). */
+  imageVersion?: string;
 }
 
 /** A live microVM as returned by ListMicrovms — id + state + start time ONLY (no tags/runId). */
@@ -151,12 +153,14 @@ export async function launchMicroVM(
     microvmId?: string;
     state?: string;
     endpoint?: string;
+    imageVersion?: string;
   };
   if (!res.microvmId) throw new Error('RunMicrovm returned no microvmId');
   return {
     microvmId: res.microvmId,
     state: res.state ?? 'PENDING',
     endpoint: res.endpoint ?? '',
+    ...(res.imageVersion ? { imageVersion: res.imageVersion } : {}),
   };
 }
 

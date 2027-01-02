@@ -180,7 +180,7 @@ test('the PR body states the arm64 tradeoff and lists hand-edits', () => {
     { jobId: 'build', flavor: 'base' },
     { jobId: 'nonexistent', flavor: 'base' },
   ]);
-  const { title, body } = rewritePrBody([plan]);
+  const { title, body } = rewritePrBody([plan], 'abc123');
   assert.match(title, /LambdaCIActions/);
   assert.match(body, /arm64/);
   assert.match(body, /Not rewritten/);

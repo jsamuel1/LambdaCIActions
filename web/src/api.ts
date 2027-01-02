@@ -95,6 +95,8 @@ export interface Repo {
   flavorMap: Record<string, string>;
   /** Per-repo auto-rewrite opt-in (ADR-031). */
   rewriteEnabled: boolean;
+  /** Whether you administer this repo on GitHub, which changing these settings needs (ADR-068). */
+  canConfigure?: boolean;
   updatedBy?: string;
   updatedAt: string;
   compat?: CompatRollup;
@@ -860,6 +862,8 @@ export const api = {
        */
       flavors: Flavor[];
       customFlavorsRead?: 'ok' | 'degraded';
+      /** Whether you may register, re-validate or delete flavors here (ADR-068). */
+      canManageFlavors?: boolean;
       readiness?: FlavorReadiness[];
       allowlist?: string[];
       unmatchedAllowlistLabels?: string[];

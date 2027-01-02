@@ -190,7 +190,7 @@ test('an already-rewritten branch with no PR gets its PR opened, not a delete in
 // claim "0 job(s) across 0 workflow file(s)" — that reads like an empty PR for a branch that
 // really does carry the rewrite.
 test('a PR body with no plan describes the earlier commits, not "0 job(s)"', () => {
-  const empty = rewritePrBody([]);
+  const empty = rewritePrBody([], 'abc123');
   assert.doesNotMatch(empty.body, /0 job\(s\)/);
   assert.match(empty.body, /committed to this branch by an earlier request/);
   // The arm64 warning is the whole point of the body and must survive both shapes.
@@ -203,7 +203,7 @@ test('a PR body with no plan describes the earlier commits, not "0 job(s)"', () 
       skipped: [],
       diff: '',
     },
-  ]);
+  ], 'abc123');
   assert.match(planned.body, /rewrites `runs-on` for 1 job\(s\) across 1 workflow file\(s\)/);
   assert.doesNotMatch(planned.body, /earlier request/);
 });
@@ -292,7 +292,7 @@ test('both rewrite gates refuse BEFORE the App credentials or any GitHub call', 
 
   // …and ahead of every call that touches the customer's repository, read or write.
   for (const call of [
-    'getRepoDefaultBranch(',
+    'getRepoById(',
     'getBranchSha(',
     'getFileContent(',
     'ensureBranch(',

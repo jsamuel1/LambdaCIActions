@@ -22,7 +22,7 @@ import {
   INSTALL_SK,
   INSTALLS_GSI1PK,
 } from '../dist/src/shared/install-store.js';
-import { canAdminInstallation, grantedInstallationIds } from '../dist/src/mgmt/session.js';
+import { canSeeInstallation, grantedInstallationIds } from '../dist/src/mgmt/session.js';
 
 const NOW = new Date('2026-07-29T00:00:00.000Z');
 
@@ -312,7 +312,7 @@ test('reconcile cannot widen authorization beyond the session grants', async () 
     },
   );
   assert.deepEqual(fetched, [11], 'only granted ids are read by primary key');
-  assert.ok(out.every((i) => canAdminInstallation(session, i.installationId)));
+  assert.ok(out.every((i) => canSeeInstallation(session, i.installationId)));
 });
 
 test('listInstallations requires an explicit grant list (no silent zero-arg regression)', () => {
@@ -411,7 +411,7 @@ test('an operator with a grant sees a legacy row through the route composition',
     get: async (id) => (id === 146431062 ? install() : undefined),
     repair: async () => true,
   });
-  const visible = out.filter((i) => canAdminInstallation(session, i.installationId));
+  const visible = out.filter((i) => canSeeInstallation(session, i.installationId));
   assert.deepEqual(
     visible.map((i) => i.accountLogin),
     ['jsamuel1'],

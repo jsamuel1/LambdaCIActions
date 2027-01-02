@@ -63,21 +63,66 @@ aws ssm put-parameter \
 Rotating this parameter invalidates every active console session — that is the revocation
 lever (ADR-022).
 
+Also create the list of people who may use the console. It holds numeric GitHub user ids
+(`gh api users/<login> --jq .id`), which are permanent. Until it exists nobody can sign in:
+
+```sh
+aws ssm put-parameter \
+  --name "/lca/<env>/config/console-user-ids" \
+  --type String \
+  --value "1234567,7654321" \
+  --region "$LCA_DEPLOY_REGION"
+```
+
 Also create the **platform-admin allow-list** (ADR-035). Platform settings changes (re-link
 the GitHub App, change runner labels, test webhook delivery) require membership in it, and it
 **fails closed**: until it exists, Settings is read-only and the API answers 403 naming the
-parameter. It is a plain `String` — a list of GitHub logins is not a secret:
+parameter. It is a plain `String` of numeric GitHub user ids, which are not secret. One entry that
+is not an id, such as a login, makes the whole list authorize nobody (ADR-068):
 
 ```sh
 aws ssm put-parameter \
   --name "/lca/<env>/config/platform-admins" \
   --type String \
-  --value "your-github-login,another-operator" \
+  --value "1234567,7654321" \
   --region "$LCA_DEPLOY_REGION"
 ```
 
+**Existing environments.** A list that still holds logins must be changed to ids. Look at it before
+the Mgmt deploy:
+
+```sh
+aws ssm get-parameter --name "/lca/<env>/config/platform-admins" \
+  --query Parameter.Value --output text --region "$LCA_DEPLOY_REGION"
+```
+
+Write the ids **right after** the Mgmt deploy, because each version of the code reads only its own
+format. Until both are done, platform settings are read-only; jobs are not affected.
+
+```sh
+aws ssm put-parameter --name "/lca/<env>/config/platform-admins" \
+  --type String --overwrite --value "1234567,7654321" --region "$LCA_DEPLOY_REGION"
+```
+
+Then sign in and check that Settings offers its actions (`canAdminPlatform` is true in
+`GET /api/settings`). `console-user-ids` is new, so create it **before** the deploy.
+
+Custom flavors need an image named `lca-<installationId>-…` (ADR-069). **Before** the deploy, list
+the ones that exist, and give any that a repo uses an image with that name:
+
+```sh
+aws dynamodb scan --table-name "lca-<env>" --filter-expression "begins_with(sk, :f)" \
+  --expression-attribute-values '{":f":{"S":"FLAVOR#"}}' \
+  --query "Items[].[pk.S,sk.S,imageArn.S]" --output text --region "$LCA_DEPLOY_REGION"
+```
+
+After the deploy, a flavor whose image does not match is not used for jobs, and the Flavors screen
+says so. Deploy `LCA-Control-<env>` together with
+`LCA-Mgmt-<env>`: the run log lookup uses the image version that Provision records, and CD does not
+deploy Control.
+
 Revocation is a parameter edit — the management λ reads it uncached, so it takes effect on the
-next request.
+next request. `console-user-ids` is cached for up to 5 minutes.
 
 The claimed runner labels (`/lca/<env>/config/runner-labels`) are created by the M1–M3 deploy.
 Once the allow-list above is in place they can be changed from the Settings screen instead of
@@ -171,7 +216,7 @@ transitional origin during a migration (see below).
 nothing persists it: there is no `cdk.context.json` in the repo and `cdk.json` doesn't carry
 it. `MgmtStack` defaults it to `''` (`lib/mgmt-stack.ts`), so a later flagless `npx cdk
 deploy LCA-Mgmt-<env> -c env=<env>` silently resets `PUBLIC_ORIGIN` to empty and regresses
-login to the Phase-2 500. A configured vanity domain (ADR-036) is the durable fix, because
+login to the Phase-2 500; people already signed in get 403 on every change. A configured vanity domain (ADR-036) is the durable fix, because
 the origin is then derived from config rather than a per-invocation flag. Until one is
 configured, the flag is the contract — confirm after any Mgmt deploy:
 
@@ -324,7 +369,8 @@ gh run watch "$(gh run list --workflow=deploy.yml --limit 1 --json databaseId -q
 runs are watched rather than automatic.
 
 What the job does: `npm ci` → `npm run build` → `npm run build:web` → assume the OIDC role →
-`cdk deploy LCA-Mgmt-dev LCA-Web-dev --exclusively` → read `ConsoleUrl` from `LCA-Web-dev`'s
+`cdk deploy LCA-Mgmt-dev LCA-Web-dev --exclusively` (with the current `ConsoleUrl` as
+`publicOrigin`, when the environment has one) → read `ConsoleUrl` from `LCA-Web-dev`'s
 outputs → `cdk deploy LCA-Mgmt-dev --exclusively -c publicOrigin=<ConsoleUrl>` → assert
 `PUBLIC_ORIGIN` actually landed on the mgmt function. `ConsoleUrl` and the deployed stack list
 go to the run summary and to a `cd-deploy-summary` artifact.
@@ -412,8 +458,12 @@ aws sts get-caller-identity --query Account --output text     # must equal the p
 # 3. Build, including the SPA bundle — LCA-Web's asset. Skipping it deploys an empty site.
 npm ci && npm run build && npm run build:web
 
-# 4. Same two passes CD runs, same --exclusively for the same reason.
-npx cdk deploy LCA-Mgmt-dev LCA-Web-dev --exclusively -c env=dev --require-approval never
+# 4. Same two passes CD runs, same --exclusively for the same reason. Pass 1 keeps the current
+#    origin. On a first deploy there is no LCA-Web-dev stack to read yet, so $url is empty.
+url=$(aws cloudformation describe-stacks --stack-name LCA-Web-dev \
+  --query "Stacks[0].Outputs[?OutputKey=='ConsoleUrl'].OutputValue" --output text)
+npx cdk deploy LCA-Mgmt-dev LCA-Web-dev --exclusively -c env=dev \
+  ${url:+-c} ${url:+"publicOrigin=$url"} --require-approval never
 
 url=$(aws cloudformation describe-stacks --stack-name LCA-Web-dev \
   --query "Stacks[0].Outputs[?OutputKey=='ConsoleUrl'].OutputValue" --output text)
@@ -508,12 +558,16 @@ only — the hot path (webhook → ingest → provision) keeps running.
 | `invalid OAuth state` right after attaching a vanity alias | login started on a host other than the one `PUBLIC_ORIGIN` names — the state cookie is host-only | Log in via the host `PUBLIC_ORIGIN` names; both hosts serve the SPA but only one completes OAuth |
 | `redirect_uri` mismatch from GitHub | App callback list lacks the current origin | Add `https://<origin>/auth/callback` in the App settings (browser-only — no API exists) |
 | `invalid OAuth state` | state cookie lost (different host, or >10 min on the GitHub page) | Retry from the console origin |
-| Redirected to Setup with `reason=no-installations` | GitHub returned no installations for this user | Install the App on an org/account you can admin |
-| Repos list empty | App granted no repositories | Add repos to the installation, then reload |
+| Redirected to Setup with `reason=no-installations` | GitHub returned no installations for this user | Install the App on an org/account you can admin, then sign in again |
+| Repos list empty, or a new repo is missing | App granted no repositories, or the repo was added after you signed in | Add repos to the installation, then sign out and back in (access is read at sign-in, ADR-068) |
+| Repo settings are read-only / 403 "repository admin on GitHub is required" | You can read the repo but do not administer it | Get admin on the repo at GitHub, then sign out and back in |
+| Sign-in answers 503 "could not read your access from GitHub" | GitHub was slow, limited the request rate, or gave an incomplete list | Try again; open sessions keep working |
 | Workflows empty | Discovery hasn't scanned yet | **Re-scan**, or push to `.github/workflows/**` |
 | Logs always "pending" | run has no `microvmId` (never launched) | Check the Provision λ logs + DLQ |
-| 403 on every API call | session's installation grants are stale | Sign out and back in (grants are frozen at login, ADR-022) |
-| Settings actions hidden / 403 "no platform administrators are configured" | `/lca/<env>/config/platform-admins` unset (fails closed, ADR-035) | Create it (Phase 0), then reload |
+| 403 on every API call | the installation is not one you had access to when you signed in | Sign out and back in (access is read at sign-in, ADR-068) |
+| Settings actions hidden / 403 "no platform administrators are configured" | `/lca/<env>/config/platform-admins` is unset (fails closed, ADR-035) | Create it with numeric ids (Phase 0), then reload |
+| 403 "has an entry that is not a numeric GitHub user id" | `platform-admins` holds a login or a typo (ADR-068) | Write numeric ids with `--overwrite` (Phase 0, Existing environments), then reload |
+| 403 "requests must come from the console itself" | The page was opened on a host other than the one `PUBLIC_ORIGIN` names, or `PUBLIC_ORIGIN` is empty | Open the console on that host and sign in there. If `PUBLIC_ORIGIN` is empty, finish pass 2 (Phase 3): re-deploy with `-c publicOrigin=...` |
 | Every delivery 401s after a relink | GitHub still signs with the old webhook secret (`hookSynced: false`) | Set the webhook secret on the App at GitHub by hand, or roll back from Settings |
 
 ### Pre-M4 rows are invisible until re-written

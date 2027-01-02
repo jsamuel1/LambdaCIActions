@@ -10,6 +10,7 @@ import {
   buildReprovisionRequest,
   requeueReason,
   reconcileStrandedJobs,
+  recentTimedOutRuns,
 } from '../dist/src/reaper/reconcile.js';
 import {
   buildRequeueUpdate,
@@ -160,10 +161,12 @@ test('buildRequeueUpdate resets the row to a provisionable queued', () => {
     'provisionedAt',
     'provisionedRunnerName',
     'provisionedFlavor',
+    'provisionedImageVersion',
     'hookTokenHash',
     'runningAt',
     'reassignedTo',
     'reassignedAt',
+    'notQueuedAt',
     '#ttl',
   ]) {
     assert.ok(removed.includes(attr), `REMOVE must include ${attr}`);
@@ -187,7 +190,7 @@ test('requeueReason names the reconciler, the attempt and the queue age', () => 
 // ---- the sweep orchestration (injected effects) -------------------------------
 
 function fakeDeps(overrides = {}) {
-  const calls = { checked: [], requeued: [], enqueued: [], metrics: [], logs: [] };
+  const calls = { marked: [], checked: [], requeued: [], enqueued: [], metrics: [], logs: [] };
   const deps = {
     jobStatus: async (run) => {
       calls.checked.push(run.jobId);
@@ -199,6 +202,9 @@ function fakeDeps(overrides = {}) {
     },
     enqueue: async (req) => {
       calls.enqueued.push(req);
+    },
+    markNotQueued: async (run) => {
+      calls.marked.push(run.jobId);
     },
     emitRequeued: (run) => calls.metrics.push(run.jobId),
     log: (r) => calls.logs.push(r),
@@ -287,6 +293,155 @@ test('a GitHub probe failure aborts the pass instead of hammering the API', asyn
   assert.equal(result.checked, 1);
   assert.equal(result.requeued, 0);
   assert.ok(calls.logs.some((l) => /pass aborted/.test(l.msg)));
+});
+
+// ---- installations are independent ---------------------------------------------
+
+/** One eligible row per (installation, n); larger n = older. */
+const rowOf = (installationId, n) =>
+  strandedRow({
+    installationId,
+    repoId: installationId,
+    runId: installationId * 1000 + n,
+    jobId: installationId * 1000 + n,
+    createdAt: iso(cfg.requeueGraceMs + n * 60_000),
+  });
+
+test("one installation's failed GitHub check leaves the others' jobs recovered", async () => {
+  const { deps, calls } = fakeDeps();
+  const probe = deps.jobStatus;
+  let failedReads = 0;
+  deps.jobStatus = async (run) => {
+    if (run.installationId === 7) {
+      failedReads++;
+      throw new Error('GitHub /app/installations/7/access_tokens failed HTTP 404: Not Found');
+    }
+    return probe(run);
+  };
+  // Installation 7 holds the oldest rows.
+  const rows = [rowOf(7, 50), rowOf(7, 49), rowOf(8, 2), rowOf(9, 1)];
+  const { result } = await reconcileStrandedJobs(deps, rows, new Set(), cfg, NOW);
+  assert.deepEqual(calls.enqueued.map((r) => r.installationId).sort(), [8, 9]);
+  assert.equal(result.requeued, 2);
+  assert.equal(failedReads, 1, 'the failing installation is not read again this sweep');
+});
+
+test("one installation's failed row reset leaves the others' jobs recovered", async () => {
+  const { deps, calls } = fakeDeps();
+  const reset = deps.requeue;
+  deps.requeue = async (run, ...rest) => {
+    if (run.installationId === 7) throw new Error('write failed');
+    return reset(run, ...rest);
+  };
+  const { requeuedKeys } = await reconcileStrandedJobs(
+    deps, [rowOf(7, 50), rowOf(8, 1)], new Set(), cfg, NOW,
+  );
+  assert.deepEqual(calls.enqueued.map((r) => r.installationId), [8]);
+  assert.deepEqual([...requeuedKeys], ['8:8001:8001']);
+});
+
+test('the checks of one sweep are shared between installations', async () => {
+  const { deps, calls } = fakeDeps();
+  const probe = deps.jobStatus;
+  deps.jobStatus = async (run) =>
+    run.installationId === 7 ? { status: 'completed', createdAt: 0 } : probe(run);
+  const many = Array.from({ length: cfg.maxChecksPerSweep + 5 }, (_, i) => rowOf(7, 100 + i));
+  const { result } = await reconcileStrandedJobs(deps, [...many, rowOf(8, 1)], new Set(), cfg, NOW);
+  assert.deepEqual(calls.enqueued.map((r) => r.installationId), [8]);
+  assert.equal(result.checked, cfg.maxChecksPerSweep, 'the cap itself is unchanged');
+});
+
+test('with more installations than checks, successive sweeps reach every one', async () => {
+  const n = cfg.maxChecksPerSweep * 3;
+  const rows = Array.from({ length: n }, (_, i) => rowOf(i + 1, 5));
+  const seen = new Set();
+  const { deps } = fakeDeps({
+    jobStatus: async (run) => {
+      seen.add(run.installationId);
+      return { status: 'completed', createdAt: 0 };
+    },
+  });
+  for (let sweep = 0; sweep < 10; sweep++) {
+    await reconcileStrandedJobs(deps, rows, new Set(), cfg, NOW + sweep * 5 * 60_000);
+  }
+  assert.equal(seen.size, n);
+});
+
+// ---- jobs GitHub does not list as queued ---------------------------------------
+
+test('finished jobs do not keep a newer stranded job from being checked', async () => {
+  for (const answer of [{ status: 'completed', createdAt: 0 }, undefined]) {
+    const old = Array.from({ length: cfg.maxChecksPerSweep * 2 }, (_, i) => ({
+      ...rowOf(7, 100 + i),
+      status: 'timed_out',
+    }));
+    const stranded = rowOf(7, 1);
+    let now = NOW;
+    const { deps, calls } = fakeDeps({
+      jobStatus: async (run) =>
+        run === stranded ? { status: 'queued', createdAt: NOW - cfg.requeueGraceMs - 60_000 } : answer,
+      markNotQueued: async (run) => {
+        run.notQueuedAt = new Date(now).toISOString();
+      },
+    });
+    for (let sweep = 0; sweep < 3; sweep++, now += 5 * 60_000) {
+      const { result } = await reconcileStrandedJobs(deps, [...old, stranded], new Set(), cfg, now);
+      assert.ok(result.checked <= cfg.maxChecksPerSweep);
+    }
+    assert.deepEqual(calls.enqueued.map((r) => r.jobId), [stranded.jobId]);
+  }
+});
+
+test('a checked row rests for an hour, then comes after the rows not checked before', async () => {
+  const checked = { ...rowOf(7, 50), notQueuedAt: iso(59 * 60_000) };
+  const verdict = requeueEligibility(checked, new Set(), cfg, NOW);
+  assert.equal(verdict.eligible, false);
+  assert.match(verdict.why, /not queued/);
+
+  checked.notQueuedAt = iso(61 * 60_000);
+  const { deps, calls } = fakeDeps();
+  await reconcileStrandedJobs(deps, [checked, rowOf(7, 1)], new Set(), cfg, NOW);
+  assert.deepEqual(calls.enqueued.map((r) => r.jobId), [7001, 7050], 'it is recovered too');
+});
+
+test('only a job that is not queued at GitHub is recorded as such', async () => {
+  const { deps, calls } = fakeDeps();
+  await reconcileStrandedJobs(deps, [rowOf(7, 1)], new Set(), cfg, NOW);
+  deps.jobStatus = async () => ({ status: 'queued', createdAt: NOW - 60_000 });
+  await reconcileStrandedJobs(deps, [rowOf(7, 2)], new Set(), cfg, NOW);
+  assert.deepEqual(calls.marked, []);
+  deps.jobStatus = async () => ({ status: 'completed', createdAt: 0 });
+  await reconcileStrandedJobs(deps, [rowOf(7, 3)], new Set(), cfg, NOW);
+  assert.deepEqual(calls.marked, [7003]);
+});
+
+test('a failed record of it is logged and the sweep goes on', async () => {
+  const { deps, calls } = fakeDeps({
+    markNotQueued: async () => {
+      throw new Error('write failed');
+    },
+  });
+  const probe = deps.jobStatus;
+  deps.jobStatus = async (run) => (run.jobId === 7050 ? undefined : probe(run));
+  await reconcileStrandedJobs(deps, [rowOf(7, 50), rowOf(7, 1)], new Set(), cfg, NOW);
+  assert.deepEqual(calls.enqueued.map((r) => r.jobId), [7001]);
+  assert.ok(calls.logs.some((l) => /could not record/.test(l.msg)));
+});
+
+test('timed_out rows are read page by page while their jobs can still be queued', async () => {
+  const hours = (n) => ({ updatedAt: iso(n * 3600_000) });
+  const read = async (pages) => {
+    let reads = 0;
+    const out = await recentTimedOutRuns(async (cursor = 0) => {
+      reads++;
+      return { runs: pages[cursor], nextCursor: cursor + 1 < pages.length ? cursor + 1 : undefined };
+    }, NOW);
+    return [reads, out.runs.length, out.complete];
+  };
+  assert.deepEqual(await read([[hours(1)], [hours(2), hours(3)], [hours(25)], [hours(26)]]), [3, 4, true]);
+  assert.deepEqual(await read([[hours(30)], [hours(31)]]), [1, 1, true]);
+  assert.deepEqual(await read([[]]), [1, 0, true]);
+  assert.deepEqual(await read(Array.from({ length: 30 }, () => [hours(1)])), [10, 10, false]);
 });
 
 test('an enqueue failure still reports the row as requeued (the reset stands)', async () => {

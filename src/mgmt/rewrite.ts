@@ -923,13 +923,42 @@ export function planPreviewFromAnalyses(
   };
 }
 
+/**
+ * Whether `after` is `before` with nothing but this module's own edits: some jobs' `runs-on:` lines
+ * now read exactly as {@link planFileRewrite} writes them, for any built-in flavor.
+ *
+ * The flavor is not checked against the stored route, which may have changed since the edit.
+ */
+export function isRewriteOf(before: string, after: string): boolean {
+  const a = splitLines(before);
+  const b = splitLines(after);
+  if (a.lines.length !== b.lines.length) return false;
+  if (a.endings.some((ending, i) => ending !== b.endings[i])) return false;
+  const selectorLines = new Set(findRunsOnLines(before).values());
+  return a.lines.every((line, i) => {
+    if (line === b.lines[i]) return true;
+    const m = selectorLines.has(i + 1) ? RUNS_ON_RE.exec(line) : null;
+    if (!m) return false;
+    return FLAVORS.some((f) => {
+      const rewritten = rewriteRunsOnValue(m[2], f.label);
+      return rewritten.ok && b.lines[i] === `${m[1]}runs-on: ${rewritten.value}`;
+    });
+  });
+}
+
 /** Branch name for the rewrite PR. Stable per repo so re-running updates the same branch. */
 export function rewriteBranchName(envName: string): string {
   return `lambda-ci-actions/adopt-labels-${envName}`;
 }
 
-/** PR title + body. Body states the arm64 tradeoff — the reviewer must see it. */
-export function rewritePrBody(files: FileRewrite[]): { title: string; body: string } {
+/**
+ * PR title + body. Body states the arm64 tradeoff — the reviewer must see it. `headSha` is the
+ * commit whose contents were checked: the branch can gain commits later, so the body names it.
+ */
+export function rewritePrBody(
+  files: FileRewrite[],
+  headSha: string,
+): { title: string; body: string } {
   const totalEdits = files.reduce((n, f) => n + f.edits.length, 0);
   const skipped = files.flatMap((f) => f.skipped.map((s) => ({ path: f.path, ...s })));
   const lines = [
@@ -948,7 +977,8 @@ export function rewritePrBody(files: FileRewrite[]): { title: string; body: stri
     'depends on x86_64 binaries or images will fail after this change. The console\'s',
     'compatibility report lists the jobs we could flag statically, but it is a heuristic.',
     '',
-    'No other lines are touched: comments, formatting and key order are preserved.',
+    `At commit ${headSha}, only \`runs-on\` lines differ from the default branch: comments,`,
+    'formatting and key order are preserved. Later commits are not covered by this description.',
   ];
   if (skipped.length) {
     lines.push('', 'Not rewritten (needs a hand edit):', '');

@@ -17,8 +17,16 @@
 // fails as an empty page, which is exactly how it manifests in production.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchRunLogs, resolveLogStreamName, streamBelongsTo, _setClient } from '../dist/src/mgmt/logs.js';
+import { fetchRunLogs, launchOf, resolveLogStreamName, streamBelongsTo, _setClient } from '../dist/src/mgmt/logs.js';
 import { parseEpochMs } from '../dist/src/mgmt/validate.js';
+import { launchMicroVM } from '../dist/src/shared/microvm.js';
+import { mintRunnerName } from '../dist/src/shared/runner-name.js';
+import { planAttributionRepair } from '../dist/src/ingest/attribution.js';
+import {
+  buildAttributeUpdate,
+  buildProtectedStampUpdate,
+  buildStampUpdate,
+} from '../dist/src/shared/run-store.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -558,6 +566,119 @@ test('resolution is exposed on its own, so callers can report the stream name', 
   );
   assert.equal(await resolveLogStreamName('/g', 'microvm-nope', '2026-08-03T10:00:00.000Z'), undefined);
   _setClient(undefined);
+});
+
+// ---- lookup by full name (rows that carry launch facts) ------------------------
+
+/** A group so busy that neither the name-ordered nor the recency-ordered scan reaches REAL_STREAM. */
+const busyGroup = () => [
+  ...Array.from({ length: 700 }, (_, i) => ({
+    name: `2026/08/03[1.0]microvm-${String(i).padStart(4, '0')}`,
+    events: [{ timestamp: 9_000_000 + i, message: 'other' }],
+  })),
+  { name: REAL_STREAM, events: [{ timestamp: 5, message: 'mine' }] },
+];
+const LAUNCH = { imageVersion: '10.0', launchedAt: '2026-08-03T10:00:05.000Z' };
+const CREATED = '2026-08-03T10:00:00.000Z';
+
+test('a row with launch facts finds its stream in one call, however busy the group is', async () => {
+  const s = fakeCloudWatch(busyGroup());
+  _setClient(s.client);
+  const page = await fetchRunLogs({ logGroupName: '/g', microvmId: VM, runCreatedAt: CREATED, launch: LAUNCH });
+  assert.equal(page.pending, false);
+  assert.equal(page.logStream, REAL_STREAM);
+  assert.deepEqual(page.events.map((e) => e.message), ['mine']);
+  assert.deepEqual(s.names(), ['DescribeLogStreams', 'FilterLogEvents']);
+  _setClient(undefined);
+});
+
+test('the full name wins over another stream whose name also contains the id', async () => {
+  const s = fakeCloudWatch([
+    { name: `2026/08/03[1.0]${VM}`, events: [{ timestamp: 1, message: 'other' }] },
+    { name: REAL_STREAM, events: [{ timestamp: 2, message: 'mine' }] },
+    { name: `${REAL_STREAM}-2`, events: [{ timestamp: 3, message: 'other' }] },
+  ]);
+  _setClient(s.client);
+  const page = await fetchRunLogs({ logGroupName: '/g', microvmId: VM, runCreatedAt: CREATED, launch: LAUNCH });
+  assert.deepEqual(page.events.map((e) => e.message), ['mine']);
+  _setClient(undefined);
+});
+
+test('a launch near midnight UTC is looked up on both dates', async () => {
+  for (const launchedAt of ['2026-08-03T23:59:50.000Z', '2026-08-04T00:00:10.000Z']) {
+    const s = fakeCloudWatch(busyGroup());
+    _setClient(s.client);
+    const launch = { ...LAUNCH, launchedAt };
+    assert.equal(await resolveLogStreamName('/g', VM, CREATED, launch), REAL_STREAM);
+    assert.ok(s.sent.length <= 2);
+  }
+  _setClient(undefined);
+});
+
+test('a job launched days after it was queued is found by its launch date', async () => {
+  const s = fakeCloudWatch([...busyGroup(), { name: `2026/08/06[10.0]${VM}` }].filter((x) => x.name !== REAL_STREAM));
+  _setClient(s.client);
+  const launch = { ...LAUNCH, launchedAt: '2026-08-06T09:00:00.000Z' };
+  assert.equal(await resolveLogStreamName('/g', VM, CREATED, launch), `2026/08/06[10.0]${VM}`);
+  _setClient(undefined);
+});
+
+test('a VM that has not written yet costs few calls even in a busy group', async () => {
+  const s = fakeCloudWatch(busyGroup().filter((x) => x.name !== REAL_STREAM));
+  _setClient(s.client);
+  const page = await fetchRunLogs({ logGroupName: '/g', microvmId: VM, runCreatedAt: CREATED, launch: LAUNCH });
+  assert.equal(page.pending, true);
+  assert.ok(s.sent.length <= 6, `got ${s.sent.length}`);
+  _setClient(undefined);
+});
+
+test('the scans still find the stream when the name is not the expected one', async () => {
+  const name = `2026/08/03/v10/${VM}`;
+  const s = fakeCloudWatch([{ name: '2026/08/03/v10/microvm-other' }, { name }]);
+  _setClient(s.client);
+  assert.equal(await resolveLogStreamName('/g', VM, CREATED, LAUNCH), name);
+  _setClient(undefined);
+});
+
+test('launchOf reads the facts of the VM that ran the job', () => {
+  const own = {
+    microvmId: 'vm-a', provisionedMicrovmId: 'vm-a', provisionedImageVersion: '10.0',
+    provisionedAt: '2026-08-03T10:00:00.000Z', runningAt: '2026-08-03T10:00:09.000Z',
+  };
+  assert.deepEqual(launchOf(own), { imageVersion: '10.0', launchedAt: own.provisionedAt });
+  // The row launched vm-a, but the job ran on vm-c (ADR-061).
+  const credited = { ...own, microvmId: 'vm-c', attributedImageVersion: '9.0' };
+  assert.deepEqual(launchOf(credited), { imageVersion: '9.0', launchedAt: own.runningAt });
+  assert.equal(launchOf({ ...credited, attributedImageVersion: undefined }), undefined);
+  assert.equal(launchOf({ microvmId: 'vm-a', provisionedMicrovmId: 'vm-a' }), undefined, 'an older row');
+  assert.equal(launchOf({ provisionedImageVersion: '10.0', provisionedAt: own.provisionedAt }), undefined);
+});
+
+test('the image version goes from the launch response to the row, and with a reassigned VM', async () => {
+  const launched = await launchMicroVM(
+    { send: async () => ({ microvmId: 'vm-a', imageVersion: '10.0' }) },
+    { imageArn: 'arn', runId: 1, jobId: 2, payload: {} },
+  );
+  assert.equal(launched.imageVersion, '10.0');
+  for (const build of [buildStampUpdate, buildProtectedStampUpdate]) {
+    const stamp = build('vm-a', 'h', 'base', 'r', new Date(0), '10.0');
+    assert.match(stamp.updateExpression, /provisionedImageVersion = if_not_exists\(provisionedImageVersion, :imageVersion\)/);
+    assert.equal(stamp.values[':imageVersion'], '10.0');
+  }
+  const plan = planAttributionRepair(
+    {
+      action: 'in_progress',
+      repository: { id: 1, full_name: 'o/r' },
+      installation: { id: 1 },
+      workflow_job: { id: 20, run_id: 10, runner_name: mintRunnerName(11, 21, 'a1b2c3d4'), labels: [] },
+    },
+    { microvmId: 'vm-a', provisionedMicrovmId: 'vm-a', provisionedImageVersion: '10.0' },
+  );
+  assert.equal(plan.credit.imageVersion, '10.0');
+  assert.equal(buildAttributeUpdate(plan.credit).values[':iv'], '10.0');
+  // The call sites, source-level like the pins below.
+  assert.match(src('src/provision/handler.ts'), /stampMicrovmId\(\{[^}]*\bimageVersion,/);
+  assert.match(src('src/mgmt/handler.ts'), /launch: launchOf\(run\.record\)/);
 });
 
 test('the since watermark is validated, so junk never reaches CloudWatch', () => {

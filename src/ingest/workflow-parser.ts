@@ -28,10 +28,69 @@ const DOCKER_ACTION_PREFIX = 'docker/';
 /** `run:` substrings that imply Docker usage. */
 const DOCKER_RUN_PATTERNS = [/\bdocker-compose\b/, /\bdocker\s/];
 
+/** Largest workflow file we parse, in bytes. Real workflows are far smaller. */
+export const MAX_WORKFLOW_BYTES = 512 * 1024;
+
+/** Most YAML aliases (`*name`) one workflow may use. */
+const MAX_ALIASES = 1_000;
+
+/**
+ * Largest document once every alias counts as a full copy, in characters plus nodes. js-yaml
+ * shares aliased nodes, but the code below visits them once per use, so this is the real work.
+ */
+const MAX_EXPANDED_SIZE = 2 * 1024 * 1024;
+
+/** Most jobs in one workflow file. */
+const MAX_JOBS = 500;
+
+/** Most characters kept of a YAML error, which can quote a whole name or tag from the file. */
+const MAX_YAML_ERROR_CHARS = 300;
+
+/** Deepest nesting, counted through aliases too. */
+const MAX_DEPTH = 100;
+
 type Unknown = Record<string, unknown>;
 
 function isRecord(v: unknown): v is Unknown {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Check the document against {@link MAX_EXPANDED_SIZE} and {@link MAX_DEPTH}. Each shared node is
+ * measured once, so the check itself costs no more than the file's own size.
+ */
+function assertWithinLimits(path: string, doc: unknown): void {
+  const measured = new Map<object, { size: number; height: number }>();
+  const open = new Set<object>();
+
+  const measure = (v: unknown, depth: number): { size: number; height: number } => {
+    if (typeof v === 'string') return { size: 1 + v.length, height: 0 };
+    if (typeof v !== 'object' || v === null) return { size: 1, height: 0 };
+    if (open.has(v)) throw new WorkflowParseError(path, 'a YAML alias refers to its own parent');
+
+    let total = measured.get(v);
+    if (!total) {
+      if (depth > MAX_DEPTH) throw new WorkflowParseError(path, `nested deeper than ${MAX_DEPTH} levels`);
+      open.add(v);
+      total = { size: 1, height: 0 };
+      for (const [key, child] of Object.entries(v)) {
+        const c = measure(child, depth + 1);
+        total.size += c.size + (Array.isArray(v) ? 0 : key.length);
+        total.height = Math.max(total.height, c.height + 1);
+        if (total.size > MAX_EXPANDED_SIZE) {
+          throw new WorkflowParseError(path, 'too large once its YAML aliases are expanded');
+        }
+      }
+      open.delete(v);
+      measured.set(v, total);
+    }
+    if (depth + total.height > MAX_DEPTH) {
+      throw new WorkflowParseError(path, `nested deeper than ${MAX_DEPTH} levels`);
+    }
+    return total;
+  };
+
+  measure(doc, 0);
 }
 
 /** Coerce a YAML scalar to its string form (numbers/booleans → string), else null. */
@@ -146,7 +205,7 @@ function normalizeMatrixDims(strategy: unknown): Record<string, string[]> {
   return out;
 }
 
-function collectArchHints(...texts: string[]): string[] {
+function collectArchHints(texts: readonly string[]): string[] {
   const hints = new Set<string>();
   for (const text of texts) {
     if (!text) continue;
@@ -195,7 +254,7 @@ function computeStepSignals(
 
   return {
     needs_docker: needsDocker,
-    arch_hints: collectArchHints(...archTexts),
+    arch_hints: collectArchHints(archTexts),
     known_actions: knownActions,
   };
 }
@@ -230,7 +289,8 @@ function parseJob(id: string, raw: unknown): ParsedJob {
  * @param path     Workflow path (e.g. `.github/workflows/ci.yml`) — used for `name`
  *                 fallback (basename) and error context.
  * @param yamlText Raw file contents.
- * @throws {WorkflowParseError} on malformed YAML or a non-mapping document.
+ * @throws {WorkflowParseError} on malformed YAML, a non-mapping document, or one over the limits
+ *                 at the top of this module.
  *
  * A well-formed workflow with no `jobs:` yields `jobs: []` (not a throw).
  */
@@ -241,12 +301,17 @@ export function parseWorkflow(path: string, yamlText: string): ParsedWorkflow {
     return { path, name: basename(path), on: [], jobs: [] };
   }
 
+  if (Buffer.byteLength(yamlText, 'utf8') > MAX_WORKFLOW_BYTES) {
+    throw new WorkflowParseError(path, `larger than ${MAX_WORKFLOW_BYTES} bytes`);
+  }
+
   let doc: unknown;
   try {
-    doc = load(yamlText);
+    doc = load(yamlText, { maxAliases: MAX_ALIASES, maxDepth: MAX_DEPTH });
   } catch (err) {
     const msg = err instanceof YAMLException || err instanceof Error ? err.message : String(err);
-    throw new WorkflowParseError(path, `malformed YAML: ${msg}`, { cause: err });
+    const short = msg.length > MAX_YAML_ERROR_CHARS ? `${msg.slice(0, MAX_YAML_ERROR_CHARS)}…` : msg;
+    throw new WorkflowParseError(path, `malformed YAML: ${short}`, { cause: err });
   }
 
   // Empty document (null/undefined) is treated as an empty workflow, not an error.
@@ -256,6 +321,7 @@ export function parseWorkflow(path: string, yamlText: string): ParsedWorkflow {
   if (!isRecord(doc)) {
     throw new WorkflowParseError(path, 'workflow root is not a mapping');
   }
+  assertWithinLimits(path, doc);
 
   const name = scalarToString(doc.name) ?? basename(path);
   const on = normalizeOn(doc.on);
@@ -263,6 +329,10 @@ export function parseWorkflow(path: string, yamlText: string): ParsedWorkflow {
   const jobs: ParsedJob[] = [];
   const rawJobs = doc.jobs;
   if (isRecord(rawJobs)) {
+    const count = Object.keys(rawJobs).length;
+    if (count > MAX_JOBS) {
+      throw new WorkflowParseError(path, `too many jobs (${count}, the limit is ${MAX_JOBS})`);
+    }
     for (const [jobId, rawJob] of Object.entries(rawJobs)) {
       jobs.push(parseJob(jobId, rawJob));
     }

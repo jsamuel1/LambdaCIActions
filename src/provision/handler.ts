@@ -19,7 +19,7 @@ import { incompatibleRunnerLabel } from '../ingest/adopt.js';
 import type { ProvisionRequest, RunHookPayload } from '../shared/types.js';
 import { resolveFlavor, needsCustomFlavors, type ResolveOptions } from './flavor.js';
 import { loadRoutableCustomFlavorsResult, getCustomFlavor } from '../shared/flavor-store.js';
-import { isCustomFlavorName } from '../shared/flavor-catalog.js';
+import { installationImageError, isCustomFlavorName } from '../shared/flavor-catalog.js';
 import { jitRunnerLabels, classifyMintFailure, NoRunnerLabelsError, TooManyRunnerLabelsError, IncompatibleRunnerLabelError, MAX_JIT_LABELS } from './labels.js';
 import { emitMetrics, isQuotaError } from '../shared/metrics.js';
 
@@ -152,8 +152,9 @@ async function provisionOne(record: SQSRecord): Promise<void> {
       throw new Error(`${detail} (custom-flavor lookup degraded — retrying)`);
     }
     const reason =
-      `custom flavor '${resolution.unresolvedCustom}' is not routable: it was deleted, or its ` +
-      'validation state is not `valid` (ADR-041). Re-validate it, or remove the label from this job.';
+      `custom flavor '${resolution.unresolvedCustom}' is not routable: it was deleted, its ` +
+      'validation state is not `valid` (ADR-041), or its image is not named for this installation ' +
+      '(ADR-069). The Flavors screen shows which. Fix the flavor there, or stop using it for this job.';
     emitMetrics(
       [{ name: 'ProvisionFailures', value: 1, unit: 'Count' }],
       { env: LCA_ENV, flavor, via: req.claimVia ?? 'label', kind: 'unroutable-flavor' },
@@ -284,9 +285,10 @@ async function provisionOne(record: SQSRecord): Promise<void> {
   };
 
   let microvmId: string;
+  let imageVersion: string | undefined;
   const launchStartedAt = Date.now();
   try {
-    ({ microvmId } = await launchMicroVM(lambda, {
+    ({ microvmId, imageVersion } = await launchMicroVM(lambda, {
       imageArn,
       runId: req.runId,
       jobId: req.jobId,
@@ -369,6 +371,7 @@ async function provisionOne(record: SQSRecord): Promise<void> {
     hookTokenHash,
     runnerName,
     flavor,
+    imageVersion,
   }).catch((err) => {
     console.error(JSON.stringify({ msg: 'microvmId stamp failed', error: errMsg(err) }));
   });
@@ -439,6 +442,9 @@ export function launchableCustomImageArn(
     );
   }
   if (!rec.imageArn) throw new Error(`custom flavor '${flavor}' has no imageArn`);
+  // The rule applies to every launch (ADR-069).
+  const imageError = installationImageError(rec.imageArn, installationId);
+  if (imageError) throw new Error(`custom flavor '${flavor}' refused: ${imageError}`);
   return rec.imageArn;
 }
 
@@ -490,7 +496,7 @@ async function lookupResolveOptions(
   opts.mode = repo?.mode ?? (req.claimVia === 'adopt' ? 'adopt' : undefined);
 
   if (req.jobName) {
-    const analyses = await listWorkflowAnalyses(req.repoId).catch(() => []);
+    const analyses = await listWorkflowAnalyses(req.installationId, req.repoId).catch(() => []);
     const match = matchJobAnalysis(analyses, {
       workflowName: req.workflowName,
       jobName: req.jobName,

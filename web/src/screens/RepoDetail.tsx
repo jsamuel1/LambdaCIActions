@@ -70,6 +70,7 @@ export function RepoDetail({
   if (!wf.data) return <Loading what="workflows" />;
 
   const repo = wf.data.repo;
+  const readOnly = !repo.canConfigure;
   const map = draft ?? repo.flavorMap;
   const adoptCandidates = wf.data.workflows.reduce((n, w) => n + (w.adoptCandidates ?? 0), 0);
   /** Jobs the live control plane cannot run — counted server-side from the same readiness data. */
@@ -131,7 +132,10 @@ export function RepoDetail({
     setErr(undefined);
     try {
       await api.rewritePr(repo.installationId, repo.repoId);
-      setMsg('Rewrite PR queued — it appears in the repo shortly. Nothing is merged for you.');
+      setMsg(
+        'Rewrite PR queued. It appears in the repo shortly, unless the rewrite branch has other ' +
+          'changes (see below).',
+      );
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
@@ -144,18 +148,24 @@ export function RepoDetail({
           <h2 className="tight">{repo.repoFullName}</h2>
           <CompatRollupView roll={wf.data.compat} />
           <span className="spacer" />
-          <button onClick={rescan}>Re-scan</button>
+          <button disabled={readOnly} onClick={rescan}>Re-scan</button>
           <button onClick={() => navigate(`/runs?repo=${repo.repoId}`)}>Runs</button>
         </div>
         <p className="muted">
           mode: {repo.mode} · enabled: {String(repo.enabled)} · default flavor:{' '}
           {repo.defaultFlavor ?? '(catalog default)'}
         </p>
+        {readOnly && (
+          <p className="muted">
+            Read-only: changing these settings needs admin access to the repo on GitHub.
+          </p>
+        )}
         <div className="row">
           <label htmlFor="repo-mode">Onboarding mode</label>
           <select
             id="repo-mode"
             value={repo.mode}
+            disabled={readOnly}
             onChange={(e) => void setMode(e.target.value as 'label' | 'adopt' | 'off')}
           >
             <option value="label">label — only jobs carrying an LCA label</option>
@@ -275,7 +285,9 @@ export function RepoDetail({
           Opens a pull request that adds LCA labels to <code>runs-on</code>, so jobs route here
           explicitly instead of relying on adopt mode. Only <code>runs-on</code> lines change —
           comments and formatting are preserved. Always a reviewable PR: never a direct push,
-          never a force-push, and nothing is merged for you.
+          never a force-push, and nothing is merged for you. If the rewrite branch already has
+          other changes, it is left as it is: merge or close its pull request, delete the branch,
+          then request the rewrite again.
         </p>
         {rewrite.error && <p className="error">{rewrite.error}</p>}
         {!rewrite.data && !rewrite.error && <Loading what="rewrite preview" />}
@@ -299,6 +311,7 @@ export function RepoDetail({
                   id="rewrite-optin"
                   type="checkbox"
                   checked={rewrite.data.repoOptedIn}
+                  disabled={readOnly}
                   onChange={(e) => void setRewriteOptIn(e.target.checked)}
                 />{' '}
                 Allow LambdaCIActions to open a rewrite PR on this repo
@@ -306,7 +319,7 @@ export function RepoDetail({
               <span className="spacer" />
               <button
                 className="primary"
-                disabled={!rewrite.data.canApply || rewrite.data.changes === 0}
+                disabled={readOnly || !rewrite.data.canApply || rewrite.data.changes === 0}
                 onClick={() => void openRewritePr()}
               >
                 Open rewrite PR
@@ -368,6 +381,7 @@ export function RepoDetail({
                 <td>
                   <select
                     value={flavor}
+                    disabled={readOnly}
                     onChange={(e) => setDraft({ ...map, [label]: e.target.value })}
                   >
                     {(flavors.data?.flavors ?? []).map((f) => (
@@ -379,6 +393,7 @@ export function RepoDetail({
                 </td>
                 <td>
                   <button
+                    disabled={readOnly}
                     onClick={() => {
                       const next = { ...map };
                       delete next[label];
@@ -407,7 +422,7 @@ export function RepoDetail({
             onChange={(e) => setNewLabel(e.target.value)}
           />
           <button
-            disabled={!newLabel.trim() || !flavors.data?.flavors.length}
+            disabled={readOnly || !newLabel.trim() || !flavors.data?.flavors.length}
             onClick={() => {
               const first = flavors.data?.flavors[0]?.name;
               if (!first) return;
@@ -417,7 +432,7 @@ export function RepoDetail({
           >
             Add override
           </button>
-          <button className="primary" disabled={!draft} onClick={() => saveMap(map)}>
+          <button className="primary" disabled={readOnly || !draft} onClick={() => saveMap(map)}>
             Save
           </button>
           {draft && <button onClick={() => setDraft(undefined)}>Cancel</button>}

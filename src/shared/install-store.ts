@@ -205,6 +205,26 @@ export async function enableRepo(installationId: number, repo: RepoRef): Promise
   );
 }
 
+/** Record a repo's current name. Only touches a row that exists. */
+export async function setRepoFullName(
+  installationId: number,
+  repoId: number,
+  repoFullName: string,
+): Promise<void> {
+  await requireDoc().send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: { pk: installPk(installationId), sk: repoSk(repoId) },
+      UpdateExpression: 'SET repoFullName = :name, updatedAt = :now',
+      ConditionExpression: 'attribute_exists(pk)',
+      ExpressionAttributeValues: { ':name': repoFullName, ':now': new Date().toISOString() },
+    }),
+  ).catch((err) => {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return;
+    throw err;
+  });
+}
+
 /** Disable a repo (repositories.removed) \u2014 stop claiming its jobs, keep the row. */
 export async function disableRepo(installationId: number, repoId: number): Promise<void> {
   const iso = new Date().toISOString();

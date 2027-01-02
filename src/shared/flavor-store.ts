@@ -13,6 +13,7 @@ import {
   customFlavorBaseNameError,
   customFlavorLabel,
   customFlavorName,
+  installationImageError,
   type CatalogFlavor,
 } from './flavor-catalog.js';
 
@@ -332,11 +333,16 @@ export function toCatalogFlavor(rec: CustomFlavorRecord): CatalogFlavor {
  *
  * This is the enforcement point the ADR calls for: everything downstream composes from this,
  * so a `pending` / `validating` / `invalid` flavor cannot become routable by any other path.
+ * A `valid` row whose image is not named for its installation is left out too (ADR-069).
  */
 export function routableCustomFlavors(
   records: readonly CustomFlavorRecord[],
 ): CatalogFlavor[] {
-  return records.filter((r) => isRoutableState(r.state)).map(toCatalogFlavor);
+  return records
+    .filter(
+      (r) => isRoutableState(r.state) && !installationImageError(r.imageArn, r.installationId),
+    )
+    .map(toCatalogFlavor);
 }
 
 // ---- registration input ----------------------------------------------------
@@ -359,7 +365,8 @@ export interface RegisterFlavorInput {
  * Build the record a registration writes. Pure, so the namespacing + collision rules are
  * testable without DynamoDB.
  *
- * Throws {@link InvalidFlavorError} on a name that is malformed or collides with a built-in —
+ * Throws {@link InvalidFlavorError} on an image not named for this installation (ADR-069), and on
+ * a name that is malformed or collides with a built-in —
  * ADR-040 requires the collision to be refused at REGISTRATION rather than resolved by precedence
  * at routing time, so an operator cannot redefine what `lambda-ci-node` means for their jobs.
  */
@@ -377,6 +384,8 @@ export function buildFlavorRecord(
       `custom flavor ${collision.field} collides with built-in flavor '${collision.collidesWith}'`,
     );
   }
+  const imageError = installationImageError(input.imageArn, input.installationId);
+  if (imageError) throw new InvalidFlavorError(imageError);
   const iso = now.toISOString();
   return {
     pk: installPk(input.installationId),
