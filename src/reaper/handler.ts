@@ -5,6 +5,7 @@ import { isLiveMicroVM, listMicroVMs, terminateMicroVM } from '../shared/microvm
 import {
   listRunsByStatus,
   listRunsByStatusPaged,
+  markNotQueued,
   requeueRunForReprovision,
   transitionRun,
 } from '../shared/run-store.js';
@@ -14,6 +15,7 @@ import { emitMetrics } from '../shared/metrics.js';
 import { dedupeKey } from '../ingest/filter.js';
 import {
   reconcileStrandedJobs,
+  recentTimedOutRuns,
   DEFAULT_RECONCILER_CONFIG,
   type ReconcilerConfig,
   type ReconcileResult,
@@ -208,9 +210,20 @@ async function reconcileQueue(
 
   try {
     const cfg = reconcilerConfigFromEnv();
-    // Candidates: the queued rows already loaded + a recent page of timed_out rows (newest
-    // first) — the rows the Reaper itself closed while their job stayed queued at GitHub.
-    const recentTimedOut = (await listRunsByStatusPaged('timed_out', { limit: 50 })).runs;
+    // Candidates: the queued rows already loaded + the recent timed_out rows — the rows the Reaper
+    // itself closed while their job stayed queued at GitHub.
+    const timedOut = await recentTimedOutRuns(
+      (cursor) => listRunsByStatusPaged('timed_out', { limit: 100, cursor }),
+      now,
+    );
+    if (!timedOut.complete) {
+      console.log(
+        JSON.stringify({
+          msg: 'queue reconciler: only the newest timed_out rows were read',
+          rows: timedOut.runs.length,
+        }),
+      );
+    }
     // App credentials are read lazily, once, and only when a candidate actually needs GitHub.
     let creds: Promise<{ appId: string; pem: string }> | undefined;
     const getCreds = () =>
@@ -242,6 +255,7 @@ async function reconcileQueue(
             reason,
             cooldownFloor,
           }),
+        markNotQueued: (run) => markNotQueued(run),
         enqueue: async (req) => {
           await sqs.send(
             new SendMessageCommand({
@@ -262,7 +276,7 @@ async function reconcileQueue(
           ),
         log: (record) => console.log(JSON.stringify(record)),
       },
-      [...active, ...recentTimedOut],
+      [...active, ...timedOut.runs],
       liveMicrovmIds,
       cfg,
       now,

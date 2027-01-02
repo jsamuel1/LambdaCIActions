@@ -986,7 +986,7 @@ test('the console exposes Unclaimed as its own destination', () => {
 });
 
 test('a cross-installation refusal opens ITS repo, not the selected installation\'s', () => {
-  // Unclaimed is platform-wide: `listRefusalsRoute` filters on `canAdminInstallation`, so a session
+  // Unclaimed is platform-wide: `listRefusalsRoute` filters on `canReadRepo`, so a session
   // with two grants sees both installations' refusals in one list. Repo detail is
   // installation-SCOPED — it fetches `?installation=<selected id>` and `authorizeRepo` looks the
   // repo up under that installation, answering a flat `404 repo not found` on a mismatch.

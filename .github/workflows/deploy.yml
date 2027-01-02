@@ -83,6 +83,9 @@ jobs:
 
       # PASS 1 — management plane + console hosting.
       #
+      # It keeps the origin the environment already has: without one the console cannot sign anyone
+      # in or accept a change until pass 2. Only a first deploy has none to keep.
+      #
       # `--exclusively` is LOAD-BEARING, not tidiness. LCA-Mgmt-dev declares CDK stack
       # dependencies on LCA-Data-dev and LCA-Control-dev, and `cdk deploy <stack>` deploys a
       # stack's DEPENDENCIES too by default. Without `-e` this "Mgmt + Web only" line would
@@ -94,9 +97,18 @@ jobs:
       - name: Deploy management plane (pass 1)
         run: |
           set -euo pipefail
+          if ! origin=$(aws cloudformation describe-stacks \
+            --stack-name LCA-Web-dev \
+            --query "Stacks[0].Outputs[?OutputKey=='ConsoleUrl'].OutputValue" \
+            --output text 2>/tmp/console-url.err); then
+            grep -q 'does not exist' /tmp/console-url.err || { cat /tmp/console-url.err >&2; exit 1; }
+            origin=''
+          fi
+          [ "$origin" != "None" ] || origin=''
           npx cdk deploy LCA-Mgmt-dev LCA-Web-dev \
             --exclusively \
             -c env=dev \
+            ${origin:+-c "publicOrigin=$origin"} \
             --require-approval never \
             --progress events
 

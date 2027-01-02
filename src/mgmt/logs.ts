@@ -4,6 +4,7 @@ import {
   DescribeLogStreamsCommand,
   type LogStream,
 } from '@aws-sdk/client-cloudwatch-logs';
+import type { RunRecord } from '../shared/types.js';
 
 /**
  * CloudWatch log reader for the Run detail screen (spec 04 § Management API →
@@ -17,7 +18,8 @@ import {
  * The microVM id is a stream-name **suffix**, not a prefix — the service names the stream
  * `<YYYY/MM/DD>[<imageVersion>]<microvmId>` — so the stream has to be RESOLVED to its exact
  * name before it can be read (ADR-048). `logStreamNamePrefix` cannot express that and
- * silently matches nothing.
+ * silently matches nothing. Rows that carry the image version give the whole name, so their
+ * stream is looked up directly; the scans below are for older rows.
  *
  * Log bodies never touch DynamoDB (spec 04); we page through CloudWatch with its own
  * `nextToken`, which the API hands back to the client verbatim as an opaque cursor.
@@ -51,6 +53,8 @@ export interface FetchLogsInput {
    * stream scan to one or two `DescribeLogStreams` pages instead of walking the group.
    */
   runCreatedAt?: string;
+  /** Launch facts that give the stream's whole name (see {@link launchOf}). */
+  launch?: VmLaunch;
   limit?: number;
   nextToken?: string;
   /**
@@ -60,6 +64,25 @@ export interface FetchLogsInput {
    * I already have".
    */
   startTime?: number;
+}
+
+/** What, besides the microVM id, makes up a stream name. */
+export interface VmLaunch {
+  imageVersion: string;
+  /** ISO time the VM was launched. */
+  launchedAt: string;
+}
+
+/**
+ * Launch facts of the VM that ran this job, or undefined when the row does not carry them (rows
+ * from before they were stored). That VM is the row's own, or another job's after a reassignment
+ * (ADR-061), and the row keeps the two apart.
+ */
+export function launchOf(run: RunRecord): VmLaunch | undefined {
+  const own = run.microvmId === run.provisionedMicrovmId;
+  const imageVersion = own ? run.provisionedImageVersion : run.attributedImageVersion;
+  const launchedAt = own ? run.provisionedAt : run.runningAt;
+  return run.microvmId && imageVersion && launchedAt ? { imageVersion, launchedAt } : undefined;
 }
 
 /** Max events per page. Keeps a single API response comfortably small. */
@@ -80,6 +103,12 @@ const STREAM_PAGE_SIZE = 50;
  * `ThrottlingException` surfaces as a 500, not a "waiting for logs" pane.
  */
 const STREAM_SCAN_BUDGET = 12;
+
+/**
+ * The same budget once a direct lookup by full name has found nothing. That already means "not
+ * written yet" unless the service has changed its name format, so the scans are only a backstop.
+ */
+const STREAM_BACKSTOP_BUDGET = 5;
 
 /**
  * Describe calls held back from the date tiers so the recency fallback can always run.
@@ -165,6 +194,26 @@ function datePrefixes(runCreatedAt: string | undefined): string[] {
   return [utcDatePrefix(at), utcDatePrefix(next)];
 }
 
+/**
+ * Every name the launched VM's stream can have. The date is the VM's start, which is close to
+ * `launchedAt` but may be on the other side of midnight UTC, hence an hour either way.
+ */
+function exactStreamNames(microvmId: string, launch: VmLaunch | undefined): string[] {
+  const at = launch ? Date.parse(launch.launchedAt) : NaN;
+  if (!launch || Number.isNaN(at)) return [];
+  const hour = 60 * 60 * 1000;
+  const dates = new Set([at - hour, at + hour].map((ms) => utcDatePrefix(new Date(ms))));
+  return [...dates].map((date) => `${date}[${launch.imageVersion}]${microvmId}`);
+}
+
+/** Whether a stream with exactly this name exists. Names sort, so it is first under its prefix. */
+async function streamExists(logGroupName: string, name: string): Promise<boolean> {
+  const res = await client().send(
+    new DescribeLogStreamsCommand({ logGroupName, logStreamNamePrefix: name, limit: 1 }),
+  );
+  return res.logStreams?.[0]?.logStreamName === name;
+}
+
 /** Outcome of one scan tier: what it found, and whether it ran out of budget doing so. */
 interface ScanResult {
   found?: string;
@@ -230,7 +279,10 @@ async function scanForStream(
 /**
  * Resolve a microVM's exact log stream name, or `undefined` when it has none yet.
  *
- * Two tiers, sharing one describe budget: date-bounded prefix scans (cheap, exact for any
+ * A row with launch facts gives the full name, so that is looked up first: one call, or two near
+ * midnight UTC, however many streams the group holds.
+ *
+ * Otherwise two tiers, sharing one describe budget: date-bounded prefix scans (cheap, exact for any
  * run whose queue date is known), then a recency-ordered scan of the group as a self-healing
  * fallback for rows with no/garbled `createdAt` or a stream stamped with an unexpected date.
  *
@@ -244,6 +296,7 @@ export async function resolveLogStreamName(
   logGroupName: string,
   microvmId: string,
   runCreatedAt?: string,
+  launch?: VmLaunch,
 ): Promise<string | undefined> {
   const key = `${logGroupName}\u0000${microvmId}`;
   const hit = streamNameCache.get(key);
@@ -252,9 +305,16 @@ export async function resolveLogStreamName(
   if (missUntil !== undefined && Date.now() < missUntil) return undefined;
   streamMissCache.delete(key);
 
-  let budget = STREAM_SCAN_BUDGET;
   let found: string | undefined;
-  const prefixes = datePrefixes(runCreatedAt);
+  const names = exactStreamNames(microvmId, launch);
+  for (const name of names) {
+    if (await streamExists(logGroupName, name)) {
+      found = name;
+      break;
+    }
+  }
+  let budget = names.length ? STREAM_BACKSTOP_BUDGET : STREAM_SCAN_BUDGET;
+  const prefixes = found ? [] : datePrefixes(runCreatedAt);
   // A miss is authoritative only if EVERY date tier listed itself out (`exhausted`) and at
   // least one of them was a populated namespace. Conjunction, not last-wins: a truncated
   // early prefix is not un-truncated by a later empty one.
@@ -262,7 +322,7 @@ export async function resolveLogStreamName(
   let sawStreams = false;
   // Hold the fallback's pages back from the date tiers, or a busy queue date spends the whole
   // budget and the fallback is skipped for lack of calls in precisely the case it is for.
-  const dateBudget = prefixes.length > 0 ? STREAM_SCAN_BUDGET - STREAM_FALLBACK_RESERVE : 0;
+  const dateBudget = prefixes.length > 0 ? budget - STREAM_FALLBACK_RESERVE : 0;
   let dateSpent = 0;
   for (const [i, prefix] of prefixes.entries()) {
     // Reserve one call for each prefix still to come, so a busy queue date cannot starve the
@@ -318,6 +378,7 @@ export async function fetchRunLogs(input: FetchLogsInput): Promise<LogPage> {
       input.logGroupName,
       input.microvmId,
       input.runCreatedAt,
+      input.launch,
     );
     // No stream for this VM: it has not booted far enough to write, or the stream aged out.
     // Either way there is nothing to read and nothing to page — say so instead of handing

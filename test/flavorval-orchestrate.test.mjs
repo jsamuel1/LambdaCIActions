@@ -47,7 +47,7 @@ function goodFlavor(over = {}) {
     memoryMb: 4096,
     capabilities: ['python'],
     description: 'CUDA smoke image',
-    imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image:gpu',
+    imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-gpu',
     smokeRepoFullName: 'acme/ci',
     smokeWorkflowPath: '.github/workflows/lca-flavor-validate.yml',
     state: 'pending',
@@ -864,7 +864,7 @@ test('a hung CLAIM fences its token, releases from validating only, and launches
   assert.deepEqual(claim.expect, {
     rev: undefined,
     createdAt: '2026-01-01T00:00:00.000Z',
-    imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image:gpu',
+    imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-gpu',
   });
   const release = s.transitions.at(-1);
   assert.equal(release.to, 'pending');
@@ -1675,7 +1675,7 @@ test('a repoint between the read and the claim: the stale run claims nothing and
   const s = scenario(happyOpts());
   const m = rowModel(s.deps.now);
   useModel(s, m);
-  const IMAGE_B = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:gpu-v2';
+  const IMAGE_B = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-gpu-v2';
   s.deps.getFlavor = async () => {
     const snapshot = m.read();
     m.repoint(IMAGE_B); // lands after the read, before the claim
@@ -1695,7 +1695,7 @@ test('a repoint that is an image swap with the SAME revision count still fails t
   // Defence in depth: the claim pins the ARN itself, not only the revision.
   const m = rowModel(() => 0);
   const stale = m.snap();
-  m.repoint('arn:aws:lambda:us-west-2:123456789012:microvm-image:other');
+  m.repoint('arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-other');
   m.row.rev = stale.rev; // pretend the revision did not move
   assert.equal(m.claim({ runId: 'r', leaseUntil: 1, expect: stale }), false);
 });
@@ -1703,7 +1703,7 @@ test('a repoint that is an image swap with the SAME revision count still fails t
 test('delete + re-register between the read and the claim: the stale run claims nothing', async () => {
   // A re-registered row starts its revision over, so it can carry the SAME `rev` (and even the same
   // ARN) as the row the run read. Only the record identity tells them apart.
-  for (const imageArn of [undefined, 'arn:aws:lambda:us-west-2:123456789012:microvm-image:new']) {
+  for (const imageArn of [undefined, 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-new']) {
     const s = scenario(happyOpts());
     const m = rowModel(s.deps.now);
     useModel(s, m);
@@ -1733,7 +1733,7 @@ test('a passing run against the model: the verdict names the launched image, and
   // And a verdict for an image the row no longer names is refused at the store.
   const m2 = rowModel(() => 0);
   assert.equal(m2.claim({ runId: 'r', leaseUntil: 1, expect: m2.snap() }), true);
-  m2.row.imageArn = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:swapped';
+  m2.row.imageArn = 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-swapped';
   assert.equal(m2.transition({ to: 'valid', runId: 'r', imageArn: m2.IMAGE_A }), false);
 });
 

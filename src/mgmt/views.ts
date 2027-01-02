@@ -1,5 +1,5 @@
 import type { RunRecord, RunStatus, WorkflowAnalysisRecord, RepoRecord } from '../shared/types.js';
-import { builtinFlavors, type CatalogFlavor } from '../shared/flavor-catalog.js';
+import { builtinFlavors, installationImageError, type CatalogFlavor } from '../shared/flavor-catalog.js';
 import { isAdoptLabel, incompatibleRunnerLabel, unreachableRunnerGroup } from '../ingest/adopt.js';
 
 /**
@@ -417,6 +417,8 @@ export interface RepoView {
   flavorMap: Record<string, string>;
   /** Per-repo auto-rewrite opt-in (ADR-031); false when unset. */
   rewriteEnabled: boolean;
+  /** Whether the session may change these settings (ADR-068). Set by the handler. */
+  canConfigure?: boolean;
   updatedBy?: string;
   updatedAt: string;
 }
@@ -556,7 +558,8 @@ export interface FlavorView {
   /**
    * Whether this flavor may currently be routed to / selected in config.
    *
-   * Always true for a built-in; for a custom flavor it is `state === 'valid'` (ADR-041). Exposed
+   * Always true for a built-in; for a custom flavor it is `state === 'valid'` (ADR-041) with an
+   * image named for the installation (ADR-069). Exposed
    * as its own field rather than left for the client to re-derive from `validationState`, so the
    * console cannot disagree with the resolver about what is routable.
    */
@@ -575,6 +578,7 @@ export interface CustomFlavorInput {
   capabilities: string[];
   description: string;
   imageArn?: string;
+  installationId?: number;
   state?: string;
   reason?: string;
 }
@@ -621,30 +625,34 @@ export function buildFlavorViews(
   if (!custom || custom.length === 0) return builtin;
   return [
     ...builtin,
-    ...custom.map((c) => ({
-      name: c.name,
-      label: c.label,
-      arch: c.arch,
-      vcpu: c.vcpu,
-      memoryMb: c.memoryMb,
-      capabilities: c.capabilities,
-      description: c.description,
-      // A custom flavor's shape is known here, so its rate is computable directly — unlike
-      // `flavorRatePerMinute`, which is name-based and built-in-scoped. This is a
-      // REGISTRATION-TIME estimate for the requested shape; it deliberately does NOT flow into
-      // run pricing yet (see `flavorRatePerMinute`), so the console must label it as an estimate
-      // rather than imply the operator will see this figure in Reports.
-      usdPerMinute: shapeRatePerMinute(c.vcpu, c.memoryMb),
-      // The operator supplied the image, so "is there an ARN" is the only availability claim we
-      // can make without probing the microVM service. Whether that ARN resolves to a real,
-      // readable image is what the ADR-041 static gate checks, and its verdict is in `state`.
-      imageAvailable: Boolean(c.imageArn),
-      custom: true,
-      ...(c.state ? { validationState: c.state } : {}),
-      ...(c.reason ? { validationReason: c.reason } : {}),
-      routable: c.state === 'valid',
-      ...(c.imageArn ? { imageArn: c.imageArn } : {}),
-    })),
+    ...custom.map((c) => {
+      const imageError = installationImageError(c.imageArn, c.installationId);
+      const reason = c.reason ?? (c.state === 'valid' ? imageError : undefined);
+      return {
+        name: c.name,
+        label: c.label,
+        arch: c.arch,
+        vcpu: c.vcpu,
+        memoryMb: c.memoryMb,
+        capabilities: c.capabilities,
+        description: c.description,
+        // A custom flavor's shape is known here, so its rate is computable directly — unlike
+        // `flavorRatePerMinute`, which is name-based and built-in-scoped. This is a
+        // REGISTRATION-TIME estimate for the requested shape; it deliberately does NOT flow into
+        // run pricing yet (see `flavorRatePerMinute`), so the console must label it as an estimate
+        // rather than imply the operator will see this figure in Reports.
+        usdPerMinute: shapeRatePerMinute(c.vcpu, c.memoryMb),
+        // The operator supplied the image, so "is there an ARN" is the only availability claim we
+        // can make without probing the microVM service. Whether that ARN resolves to a real,
+        // readable image is what the ADR-041 static gate checks, and its verdict is in `state`.
+        imageAvailable: Boolean(c.imageArn),
+        custom: true,
+        ...(c.state ? { validationState: c.state } : {}),
+        ...(reason ? { validationReason: reason } : {}),
+        routable: c.state === 'valid' && !imageError,
+        ...(c.imageArn ? { imageArn: c.imageArn } : {}),
+      };
+    }),
   ];
 }
 

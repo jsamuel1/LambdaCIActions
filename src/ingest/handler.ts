@@ -561,7 +561,7 @@ async function handleWorkflowJob(
   // a job through the very gate that just refused it.
   let postClaim: { gate: 'runner-group' | 'compat-block'; reason: string; group?: string } | undefined;
   try {
-    const analyses = await listWorkflowAnalyses(wf.repository.id);
+    const analyses = await listWorkflowAnalyses(wf.installation.id, wf.repository.id);
     const match = matchJobAnalysis(analyses, {
       workflowName: wf.workflow_job.workflow_name,
       jobName: wf.workflow_job.name,

@@ -65,7 +65,7 @@ export function Repos({
                 </td>
                 <td>
                   <button
-                    disabled={busy === r.repoId}
+                    disabled={busy === r.repoId || !r.canConfigure}
                     onClick={() => patch(r, { enabled: !r.enabled })}
                   >
                     {r.enabled ? 'Disable' : 'Enable'}
@@ -74,7 +74,7 @@ export function Repos({
                 <td>
                   <select
                     value={r.mode}
-                    disabled={busy === r.repoId}
+                    disabled={busy === r.repoId || !r.canConfigure}
                     onChange={(e) => patch(r, { mode: e.target.value })}
                   >
                     <option value="label">label</option>
@@ -85,7 +85,7 @@ export function Repos({
                 <td>
                   <select
                     value={r.defaultFlavor ?? ''}
-                    disabled={busy === r.repoId || !flavors.data}
+                    disabled={busy === r.repoId || !flavors.data || !r.canConfigure}
                     onChange={(e) =>
                       // Empty selection clears the override (API accepts null → REMOVE).
                       patch(r, { defaultFlavor: e.target.value === '' ? null : e.target.value })
@@ -111,8 +111,8 @@ export function Repos({
             {!repos.data.repos.length && (
               <tr>
                 <td colSpan={6} className="muted">
-                  No repos granted to this installation yet. Add repositories to the GitHub App
-                  installation, then reload.
+                  No repos to show. Add repositories to the GitHub App installation, then sign out
+                  and in again: what you can see is read from GitHub at sign-in.
                 </td>
               </tr>
             )}
@@ -124,7 +124,7 @@ export function Repos({
         — GitHub runs them on its own runners instead. <code>adopt</code> mode claims jobs that use
         standard GitHub-hosted labels (<code>ubuntu-latest</code> and friends) with no YAML edits;
         those runners are <strong>arm64 only</strong>, so check each repo's compatibility findings
-        before switching it on.
+        before switching it on. Settings are read-only for repos you do not administer on GitHub.
       </p>
     </div>
   );

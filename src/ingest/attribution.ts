@@ -181,6 +181,7 @@ export function planAttributionRepair(
       // In a reassignment chain `flavor` belongs to the VM that ran this source job, while
       // `provisionedFlavor` belongs to the source's launched VM — the one running `actual`.
       flavor: source?.provisionedFlavor ?? source?.flavor,
+      ...(source?.provisionedImageVersion ? { imageVersion: source.provisionedImageVersion } : {}),
       attributedFrom: intended,
       // The provision stamp's immutable launch clock survives a status/release race. Legacy rows
       // predate it, so their `runningAt` remains the fallback.

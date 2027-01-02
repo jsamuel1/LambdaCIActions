@@ -259,6 +259,10 @@ export interface RunRecord {
   provisionedRunnerName?: string;
   /** Flavor of the VM launched under this row's ref; follows `provisionedMicrovmId`. */
   provisionedFlavor?: string;
+  /** Image version of the launched VM; names its log stream (ADR-048). Absent on older rows. */
+  provisionedImageVersion?: string;
+  /** Image version of `microvmId` when that VM was launched for another job (`attributedFrom`). */
+  attributedImageVersion?: string;
   /** First entry into `running`: the queue-to-start boundary and the billing start. */
   runningAt?: string; // ISO8601
   /**
@@ -293,6 +297,8 @@ export interface RunRecord {
    */
   requeuedAt?: string; // ISO8601
   requeueCount?: number;
+  /** When the reconciler last found that GitHub does not list this job as queued (ADR-063). */
+  notQueuedAt?: string; // ISO8601
   /**
    * The microVM **launched under this row's ref** (ADR-061). Written once at launch, never moved.
    *

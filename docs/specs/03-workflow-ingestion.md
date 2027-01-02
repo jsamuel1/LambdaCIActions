@@ -39,7 +39,8 @@ Triggered by:
 
 Mechanics:
 1. Mint installation token ([01](01-github-app.md)).
-2. `GET /repos/{o}/{r}/contents/.github/workflows` → list `*.yml|*.yaml`.
+2. `GET /repositories/{id}` → the repo's current name (stored if it changed), then
+   `GET /repos/{o}/{r}/contents/.github/workflows` → list `*.yml|*.yaml`.
 3. Fetch each file's content (record the commit `sha`).
 4. Parse → upsert `Workflow` rows (keyed by path) with `last_parsed_sha`.
 
@@ -52,7 +53,13 @@ reason) is what will actually happen rather than a label-mode approximation. Tha
 just a console decoration: the auto-rewrite planner reads its flavor to choose the label it
 writes into a customer's PR. Because the preview is mode-dependent, changing a repo's `mode`
 from the console **enqueues a re-scan** instead of waiting for the next `push`.
-Malformed YAML persists as a `parseError` row (surfaced in the UI, not retried).
+Malformed YAML persists as a `parseError` row (surfaced in the UI, not retried; the YAML error is
+cut to 300 characters). So does a
+workflow over the parser's limits: 512 KB of text, 1,000 YAML aliases, 2 MB once every alias
+counts as a full copy, 100 levels of nesting, 500 jobs, or an analysis over 320 KB (a DynamoDB item
+holds 400 KB). The scan then carries on with the repo's other files. One scan reads at most 300 files
+and starts no new file after 180 seconds; each remaining file gets a `parseError` row that starts
+with `not scanned`.
 
 Consumers correlate a `workflow_job` webhook to its analysis by **rendered name**
 (`workflow_job.workflow_name` → workflow `name`, `workflow_job.name` → job `name:` or
@@ -312,7 +319,8 @@ Implemented in M5 (ADR-031). Behaviour:
 - The GitHub-hosted label is **removed** rather than kept alongside ours — leaving it would
   require a runner advertising it and defeat the rewrite (label containment, ADR-030).
 - Branch + PR only: never a direct push, never a force-push, an existing PR is updated rather
-  than duplicated, and nothing is auto-merged. Commits are `sha`-guarded so a concurrent edit
+  than duplicated, and nothing is auto-merged. The branch must hold only our own `runs-on:`
+  edits: one with any other change is left alone, and no PR is opened or updated from it. Commits are `sha`-guarded so a concurrent edit
   is rejected rather than clobbered.
 - A separate control-plane λ performs the write; the management API only enqueues, so the
   read-mostly console role never gains `contents:write` (ADR-025 boundary preserved).

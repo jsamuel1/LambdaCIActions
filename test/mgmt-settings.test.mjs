@@ -26,7 +26,7 @@ import {
   hostedLabelsIn,
   scopeSettingsView,
 } from '../dist/src/mgmt/views.js';
-import { canAdminPlatform, parsePlatformAdmins } from '../dist/src/mgmt/session.js';
+import { canAdminPlatform, parseUserIds } from '../dist/src/mgmt/session.js';
 import {
   assertNoSecrets,
   containsSecretShape,
@@ -544,20 +544,26 @@ test('insecure_ssl at GitHub is degraded regardless of delivery success', () => 
 // ---- platform-admin gate ---------------------------------------------------
 
 test('platform admin gate fails CLOSED when the allow-list is unset', () => {
-  const session = { login: 'alice', installations: [{ installationId: 1, accountLogin: 'acme' }] };
-  assert.equal(canAdminPlatform(session, parsePlatformAdmins(undefined)), false);
-  assert.equal(canAdminPlatform(session, parsePlatformAdmins('')), false);
+  const session = { userId: 42, login: 'alice', installations: [{ installationId: 1, accountLogin: 'acme' }] };
+  assert.equal(canAdminPlatform(session, parseUserIds(undefined)), false);
+  assert.equal(canAdminPlatform(session, parseUserIds('')), false);
 });
 
-test('platform admin gate matches logins case-insensitively', () => {
-  const session = { login: 'Alice', installations: [] };
-  assert.equal(canAdminPlatform(session, parsePlatformAdmins('bob, alice')), true);
-  assert.equal(canAdminPlatform(session, parsePlatformAdmins('bob,carol')), false);
+test('platform admin gate matches numeric user ids, and a list with a login in it authorizes nobody', () => {
+  const session = { userId: 42, login: 'alice', installations: [] };
+  assert.equal(canAdminPlatform(session, parseUserIds('7, 42')), true);
+  assert.equal(canAdminPlatform(session, parseUserIds('7,420')), false);
+  assert.equal(canAdminPlatform(session, parseUserIds('alice')), false);
+  assert.equal(canAdminPlatform(session, parseUserIds('42,alice')), false);
 });
 
 test('installation admin rights alone do not grant platform authority', () => {
-  const session = { login: 'mallory', installations: [{ installationId: 7, accountLogin: 'x' }] };
-  assert.equal(canAdminPlatform(session, ['alice']), false);
+  const session = {
+    userId: 43,
+    login: 'mallory',
+    installations: [{ installationId: 7, accountLogin: 'x', ownAccount: true, read: [1], admin: [1] }],
+  };
+  assert.equal(canAdminPlatform(session, [42]), false);
 });
 
 // ---- redaction guard -------------------------------------------------------

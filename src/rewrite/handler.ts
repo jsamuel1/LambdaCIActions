@@ -1,12 +1,13 @@
 import type { SQSEvent, SQSBatchResponse } from 'aws-lambda';
 import { getParam } from '../shared/ssm.js';
 import {
+  compareToBase,
   ensureBranch,
   ensurePullRequest,
   findOpenPullRequest,
   getBranchSha,
   getFileContent,
-  getRepoDefaultBranch,
+  getRepoById,
   githubErrorStatus,
   isNoCommitsBetween,
   putFileOnBranch,
@@ -14,6 +15,7 @@ import {
 import { getRepo } from '../shared/install-store.js';
 import { listWorkflowAnalyses } from '../shared/workflow-store.js';
 import {
+  isRewriteOf,
   planFileRewrite,
   rewriteBranchName,
   rewritePrBody,
@@ -73,7 +75,13 @@ export async function handler(event: SQSEvent): Promise<SQSBatchResponse> {
 }
 
 export interface RewriteOutcome {
-  status: 'disabled' | 'not-opted-in' | 'nothing-to-do' | 'opened' | 'updated';
+  status:
+    | 'disabled'
+    | 'not-opted-in'
+    | 'other-changes'
+    | 'nothing-to-do'
+    | 'opened'
+    | 'updated';
   prUrl?: string;
   files: FileRewrite[];
   reason?: string;
@@ -107,15 +115,40 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
   }
 
   const [appId, pem] = await Promise.all([getParam(APP_ID_PARAM), getParam(APP_PEM_PARAM)]);
+  // The opt-in above is for a repo id, so the name to write to comes from that id.
+  const { defaultBranch: baseBranch, ...name } = await getRepoById({
+    appId,
+    pem,
+    installationId: req.installationId,
+    repoId: req.repoId,
+  });
+  req = { ...req, ...name };
   const creds = { appId, pem, installationId: req.installationId, owner: req.owner, repo: req.repo };
 
   // Establish which ref to PLAN against before writing anything. The branch is NOT created
   // here: creating a ref is a visible, permanent change to the customer's repository, and a
   // request that turns out to have nothing to rewrite (the common second-click case) must
   // leave no trace. So probe first, and create only once there is an edit to commit.
-  const baseBranch = await getRepoDefaultBranch(creds);
   const branch = rewriteBranchName(LCA_ENV);
   const existingSha = await getBranchSha({ ...creds, branch });
+
+  // The PR we open says it only changes `runs-on:` lines, so the branch must hold nothing else.
+  // Checked before we build on an existing branch, and again on its final tip before the PR opens.
+  const refuseOtherChanges = (found: string): RewriteOutcome => {
+    const out: RewriteOutcome = {
+      status: 'other-changes',
+      files: [],
+      reason:
+        `branch '${branch}' has changes beyond the runs-on rewrite (${found}), so it was left as it is. ` +
+        'Merge or close any pull request from it, then delete the branch and request the rewrite again.',
+    };
+    console.log(JSON.stringify({ msg: 'rewrite refused', repo: req.repoFullName, ...out }));
+    return out;
+  };
+  if (existingSha) {
+    const found = await findOtherChange(creds, baseBranch, existingSha);
+    if (found) return refuseOtherChanges(found);
+  }
   // Plan (and take blob shas) from the ref we are about to WRITE to. On a first run the
   // branch does not exist yet, so we plan against the default branch it will be cut from; on
   // a re-run the branch already holds our earlier rewrite, and reading the default branch
@@ -126,7 +159,7 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
   // Re-plan against the CURRENT file contents rather than trusting the dry run the operator
   // saw: the workflow may have changed since. `rewriteTargets` skips jobs that already carry
   // an LCA label, so a re-run naturally becomes a no-op for files we already rewrote.
-  const analyses = await listWorkflowAnalyses(req.repoId);
+  const analyses = await listWorkflowAnalyses(req.installationId, req.repoId);
   const plans: { plan: FileRewrite; sha: string }[] = [];
   const missing: string[] = [];
   for (const analysis of analyses) {
@@ -200,11 +233,14 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
     let prCreated = false;
     if (!open && existingSha) {
       try {
+        if ((await getBranchSha({ ...creds, branch })) !== existingSha) {
+          throw new Error(`branch '${branch}' moved during the request; retrying`);
+        }
         const pr = await ensurePullRequest({
           ...creds,
           branch,
           base: baseBranch,
-          ...rewritePrBody([]),
+          ...rewritePrBody([], existingSha),
         });
         open = { url: pr.url, number: pr.number };
         prCreated = pr.created;
@@ -263,7 +299,10 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
 
   // There ARE edits, so the branch is needed now. Idempotent: created on the first apply,
   // adopted (never reset — resetting would be a force-push, ADR-031) on a re-run.
-  await ensureBranch({ ...creds, branch, fromBranch: baseBranch });
+  const ensured = await ensureBranch({ ...creds, branch, fromBranch: baseBranch });
+  if (!ensured.created && ensured.sha !== existingSha) {
+    throw new Error(`branch '${branch}' moved during the request; retrying`);
+  }
 
   for (const { plan, sha } of plans) {
     await putFileOnBranch({
@@ -276,7 +315,12 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
     });
   }
 
-  const { title, body } = rewritePrBody(plans.map((p) => p.plan));
+  const tip = await getBranchSha({ ...creds, branch });
+  if (!tip) throw new Error(`branch '${branch}' is not readable after the commits; retrying`);
+  const found = await findOtherChange(creds, baseBranch, tip);
+  if (found) return refuseOtherChanges(found);
+
+  const { title, body } = rewritePrBody(plans.map((p) => p.plan), tip);
   const pr = await ensurePullRequest({ ...creds, branch, base: baseBranch, title, body });
 
   const out: RewriteOutcome = {
@@ -295,6 +339,30 @@ async function rewriteOne(req: RewriteRequest): Promise<RewriteOutcome> {
     }),
   );
   return out;
+}
+
+/**
+ * The first thing a commit changes, relative to where it left the default branch, that is not one
+ * of our own `runs-on:` edits. Undefined when there is none. Compares contents, because the
+ * contents are what the PR describes.
+ */
+async function findOtherChange(
+  creds: { appId: string; pem: string; installationId: number; owner: string; repo: string },
+  baseBranch: string,
+  sha: string,
+): Promise<string | undefined> {
+  const diff = await compareToBase({ ...creds, base: baseBranch, headSha: sha });
+  if (!diff.complete) return 'too many changed files to check';
+  const other = diff.files.find(
+    (f) => f.status !== 'modified' || !/^\.github\/workflows\/[^/]+\.ya?ml$/i.test(f.path),
+  );
+  if (other) return `${other.status} ${other.path}`;
+  for (const { path } of diff.files) {
+    const before = await getFileContent({ ...creds, path, ref: diff.mergeBaseSha });
+    const after = await getFileContent({ ...creds, path, ref: sha });
+    if (!isRewriteOf(before.content, after.content)) return `modified ${path}`;
+  }
+  return undefined;
 }
 
 function errMsg(err: unknown): string {

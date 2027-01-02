@@ -26,7 +26,7 @@ import { buildFlavorViews, flavorNames } from '../dist/src/mgmt/views.js';
 import { matchRoute } from '../dist/src/mgmt/router.js';
 import { needsCustomFlavors, resolveFlavor } from '../dist/src/provision/flavor.js';
 
-const ARN = 'arn:aws:lambda:us-east-1:123456789012:microvm-image/gpu-builder';
+const ARN = 'arn:aws:lambda:us-east-1:123456789012:microvm-image/lca-42-gpu-builder';
 
 /** A registration body that passes every rule, so each test can break exactly one thing. */
 function body(over = {}) {
@@ -213,11 +213,11 @@ test('a smoke workflow path is confined to .github/workflows', () => {
 });
 
 test('the re-validate body accepts an absent or valid ARN and refuses anything else', () => {
-  assert.deepEqual(validateRevalidateBody(undefined).value, {});
-  assert.deepEqual(validateRevalidateBody({}).value, {});
-  assert.deepEqual(validateRevalidateBody({ imageArn: ARN }).value, { imageArn: ARN });
-  assert.equal(validateRevalidateBody({ imageArn: 'nope' }).ok, false);
-  assert.equal(validateRevalidateBody({ force: true }).ok, false);
+  assert.deepEqual(validateRevalidateBody(undefined, 42).value, {});
+  assert.deepEqual(validateRevalidateBody({}, 42).value, {});
+  assert.deepEqual(validateRevalidateBody({ imageArn: ARN }, 42).value, { imageArn: ARN });
+  assert.equal(validateRevalidateBody({ imageArn: 'nope' }, 42).ok, false);
+  assert.equal(validateRevalidateBody({ force: true }, 42).ok, false);
 });
 
 // ---- 4. views + routes -----------------------------------------------------
@@ -234,6 +234,7 @@ test('the console lists a custom flavor in every state but marks only `valid` ro
     capabilities: ['docker'],
     description: 'GPU builder',
     imageArn: ARN,
+    installationId: 42,
     state,
     reason,
   });
@@ -499,7 +500,7 @@ test('a malformed installation is refused, not silently answered unscoped', asyn
   // fall through to that same branch and return 200 with no custom rows and NO `customFlavorsRead`
   // field — so a client could not distinguish "your scope was dropped" from "this installation has
   // none", which is the exact conflation the degraded-read reporting above exists to prevent. It
-  // also skipped `canAdminInstallation` entirely, so the reply shape depended on a typo.
+  // also skipped `canSeeInstallation` entirely, so the reply shape depended on a typo.
   const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   const src = strip(readFileSync(new URL('../src/mgmt/handler.ts', import.meta.url), 'utf8'));
   const at = src.indexOf("case 'listFlavors'");

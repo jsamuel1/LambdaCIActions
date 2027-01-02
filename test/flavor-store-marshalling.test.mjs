@@ -434,7 +434,7 @@ test('operator writes that make a run owed record the restart in the SAME write'
         memoryMb: 4096,
         capabilities: [],
         description: '',
-        imageArn: 'arn:x',
+        imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image:lca-42-good',
       },
       new Date(1_700_000_000_000),
       retrigger,

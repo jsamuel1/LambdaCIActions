@@ -2,7 +2,13 @@ import {
   KNOWN_CAPABILITIES,
   areCapabilitiesKnown,
 } from '../provision/flavor.js';
-import { builtinCollision, customFlavorBaseNameError, customFlavorLabel, customFlavorName } from '../shared/flavor-catalog.js';
+import {
+  builtinCollision,
+  customFlavorBaseNameError,
+  customFlavorLabel,
+  customFlavorName,
+  installationImageError,
+} from '../shared/flavor-catalog.js';
 import type { CustomFlavorRecord } from '../shared/flavor-store.js';
 import type { MicroVMImageState } from '../shared/microvm.js';
 
@@ -45,6 +51,7 @@ export interface StaticGateFailure {
     | 'unknown-capability'
     | 'memory-out-of-bounds'
     | 'missing-image-arn'
+    | 'image-not-for-installation'
     | 'image-unusable'
     | 'image-unreadable'
     | 'image-probe-failed'
@@ -91,7 +98,7 @@ export interface StaticGateInput {
   /** The flavor as registered (or as proposed, for a pre-save preview). */
   flavor: Pick<
     CustomFlavorRecord,
-    'base' | 'name' | 'label' | 'arch' | 'vcpu' | 'memoryMb' | 'capabilities' | 'imageArn'
+    'installationId' | 'base' | 'name' | 'label' | 'arch' | 'vcpu' | 'memoryMb' | 'capabilities' | 'imageArn'
   > &
     Partial<Pick<CustomFlavorRecord, 'smokeRepoFullName'>>;
   /**
@@ -170,8 +177,12 @@ export function staticGate(input: StaticGateInput): StaticGateResult {
     });
   }
 
+  const imageError = installationImageError(f.imageArn, f.installationId);
   if (!f.imageArn) {
     failures.push({ code: 'missing-image-arn', message: 'imageArn is required' });
+  } else if (imageError) {
+    // Decided by the name alone (ADR-069), so what a probe said about the image is not reported.
+    failures.push({ code: 'image-not-for-installation', message: imageError });
   } else if (input.image) {
     if (input.image.state === 'UNKNOWN') {
       // The probe itself did not run (throttle, an SDK without the command, an unmodelled error).

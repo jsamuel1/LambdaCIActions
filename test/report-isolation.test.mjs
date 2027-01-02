@@ -19,8 +19,16 @@ import { asRawCursor } from '../dist/src/shared/cursor.js';
 
 const NOW = new Date('2026-07-15T12:00:00.000Z');
 
+/** Repos 1..24 are readable under each installation unless the test says otherwise. */
+const READABLE = Array.from({ length: 24 }, (_, i) => i + 1);
 function session(installations) {
-  return { login: 'operator', installations, iat: 0, exp: 2 ** 40 };
+  return {
+    userId: 42,
+    login: 'operator',
+    installations: installations.map((i) => ({ read: READABLE, ...i })),
+    iat: 0,
+    exp: 2 ** 40,
+  };
 }
 
 const MINE = session([{ installationId: 11, accountLogin: 'mine' }]);
@@ -170,6 +178,38 @@ test('a repo granted via two installations is not double-counted', async () => {
   assert.deepEqual(idx.queried, [1], 'a shared repo was queried once per installation');
   assert.equal(res.runs.length, 1);
   assert.deepEqual(res.repoIds, [1]);
+});
+
+test('only repos the person may read are queried', async () => {
+  const mine = session([{ installationId: 11, accountLogin: 'mine', read: [1] }]);
+  const idx = fakeIndex({ 1: [[job(1)]], 3: [[job(3, { installationId: 11 })]] });
+  const res = await fetchReportRuns(mine, spec(), {
+    listRepos: (s, sp) =>
+      resolveVisibleRepos(s, sp, {
+        listRepos: async () => [
+          { repoId: 1, repoFullName: 'mine/service' },
+          { repoId: 3, repoFullName: 'mine/other' },
+        ],
+      }),
+    listRunsByRepo: idx.listRunsByRepo,
+  });
+  assert.deepEqual(idx.queried, [1]);
+  assert.deepEqual(res.repoIds, [1]);
+  assert.equal(res.runs.length, 1);
+});
+
+test('rows recorded under another installation are left out, and do not use the row budget', async () => {
+  // A repo keeps its id when it moves, so one partition can hold rows from two installations.
+  const elsewhere = Array.from({ length: MAX_TOTAL_ROWS }, (_, n) =>
+    job(1, { jobId: n + 1, installationId: 22 }),
+  );
+  const idx = fakeIndex({ 1: [elsewhere, [job(1, { jobId: 7 })]] });
+  const res = await fetchReportRuns(MINE, spec(), {
+    listRepos: async () => [{ repoId: 1, repoFullName: 'mine/service' }],
+    listRunsByRepo: idx.listRunsByRepo,
+  });
+  assert.deepEqual(res.runs.map((r) => [r.installationId, r.jobId]), [[11, 7]]);
+  assert.equal(res.complete, true);
 });
 
 test('paging stops as soon as a page predates the window', async () => {

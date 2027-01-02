@@ -9,7 +9,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -98,4 +100,34 @@ test('credentials come from the OIDC role, never long-lived keys', () => {
   assert.match(text, /role-to-assume:\s*arn:aws:iam::863638663908:role\/lca-dev-github-deploy/);
   assert.doesNotMatch(text, /aws-access-key-id/, 'no static access keys in CD');
   assert.doesNotMatch(text, /aws-secret-access-key/);
+});
+
+test('pass 1 deploys with the origin the environment already has', (t) => {
+  const step = /- name: Deploy management plane \(pass 1\)\n\s+run: \|\n((?: {10}.*\n|\n)+)/.exec(text)[1];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lca-cd-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tool = (name, body) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  tool('npx', 'printf "%s\\n" "$@"');
+  const pass1 = (aws) => {
+    tool('aws', aws);
+    const script = step.replaceAll('/tmp/', `${dir}/`);
+    const res = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}` } });
+    return { ok: res.status === 0, args: res.stdout.trim().split('\n'), err: res.stderr };
+  };
+
+  const again = pass1('echo https://console.example.test');
+  assert.ok(again.ok, again.err);
+  assert.equal(again.args[again.args.indexOf('publicOrigin=https://console.example.test') - 1], '-c');
+
+  for (const none of ['echo "Stack with id LCA-Web-dev does not exist" >&2; exit 254', 'echo None', 'true']) {
+    const first = pass1(none);
+    assert.ok(first.ok, first.err);
+    assert.ok(first.args.includes('LCA-Mgmt-dev'));
+    assert.ok(!first.args.some((a) => a.includes('publicOrigin')), 'a first deploy has no origin yet');
+  }
+
+  const unread = pass1('echo "AccessDenied: not authorized" >&2; exit 254');
+  assert.equal(unread.ok, false);
+  assert.match(unread.err, /AccessDenied/);
+  assert.ok(!unread.args.includes('deploy'), 'nothing is deployed when the origin cannot be read');
 });

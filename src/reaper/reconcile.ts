@@ -1,5 +1,6 @@
 import type { ProvisionRequest, RunRecord } from '../shared/types.js';
-import { MAX_JOB_REQUEUES } from '../shared/run-store.js';
+import type { RawCursor } from '../shared/cursor.js';
+import { MAX_JOB_REQUEUES, type RunPage } from '../shared/run-store.js';
 
 /**
  * Queue reconciler (ADR-063): re-provision jobs GitHub still has queued but we no longer serve.
@@ -41,6 +42,40 @@ export const DEFAULT_RECONCILER_CONFIG: ReconcilerConfig = {
   maxChecksPerSweep: 15,
   maxRequeuesPerJob: MAX_JOB_REQUEUES,
 };
+
+/**
+ * How long a row rests after GitHub said its job is not queued. Not forever: a 404 can also mean
+ * that the App could not see the repo at that moment.
+ */
+const NOT_QUEUED_REST_MS = 60 * 60_000;
+
+/** GitHub ends a job that stays queued for a self-hosted runner this long, so older rows can wait. */
+const MAX_GITHUB_QUEUE_MS = 24 * 60 * 60_000;
+
+/** Most pages of `timed_out` rows one sweep reads. */
+const MAX_TIMED_OUT_PAGES = 10;
+
+/**
+ * The `timed_out` rows one sweep considers, newest first: the first page, then further pages while
+ * their jobs could still be queued at GitHub. `complete` is false when the page limit cut it short.
+ */
+export async function recentTimedOutRuns(
+  readPage: (cursor?: RawCursor) => Promise<RunPage>,
+  now: number,
+): Promise<{ runs: RunRecord[]; complete: boolean }> {
+  const runs: RunRecord[] = [];
+  let cursor: RawCursor | undefined;
+  for (let page = 0; page < MAX_TIMED_OUT_PAGES; page++) {
+    const res = await readPage(cursor);
+    runs.push(...res.runs);
+    cursor = res.nextCursor;
+    const last = res.runs.at(-1);
+    if (!cursor || !last || now - Date.parse(last.updatedAt) > MAX_GITHUB_QUEUE_MS) {
+      return { runs, complete: true };
+    }
+  }
+  return { runs, complete: false };
+}
 
 export type RequeueEligibility = { eligible: true } | { eligible: false; why: string };
 
@@ -91,6 +126,9 @@ export function requeueEligibility(
       eligible: false,
       why: `launched microVM ${run.provisionedMicrovmId} is still live (self-terminate must stay resolvable, ADR-021)`,
     };
+  }
+  if (run.notQueuedAt && now - Date.parse(run.notQueuedAt) < NOT_QUEUED_REST_MS) {
+    return { eligible: false, why: 'GitHub recently said the job is not queued' };
   }
   // Row-side quiet period. For a `queued` row, `updatedAt` moved on creation, release or requeue —
   // after each of which a full grace of waiting is correct (a provision may be in flight). A
@@ -159,6 +197,8 @@ export interface JobProbe {
 export interface ReconcileDeps {
   /** GitHub ground truth for one job; `undefined` = the run is gone (404). */
   jobStatus(run: RunRecord): Promise<JobProbe | undefined>;
+  /** Record on the row that GitHub does not list the job as queued (`markNotQueued`). */
+  markNotQueued(run: RunRecord): Promise<void>;
   /** Guarded row reset (`requeueRunForReprovision`); false = fences refused (benign). */
   requeue(run: RunRecord, reason: string, cooldownFloor: string): Promise<boolean>;
   /** Send the provisioning message (SQS FIFO, same dedupe key as Ingest). */
@@ -177,21 +217,50 @@ export interface ReconcileResult {
   requeued: number;
 }
 
+/** The rotation below moves one place a minute: 5 places per 5-minute sweep, inside the 15 checks. */
+const TURN_MS = 60_000;
+
+/**
+ * Order candidates so that installations take turns: the first row of each, then the second of
+ * each, and so on. Row order within an installation is kept. Which installation goes first moves
+ * on with the clock, so with more installations than `maxChecksPerSweep` each still gets a turn.
+ */
+function takeTurns<T extends { run: RunRecord }>(candidates: T[], now: number): T[] {
+  const groups = new Map<number, T[]>();
+  for (const c of candidates) {
+    const group = groups.get(c.run.installationId);
+    if (group) group.push(c);
+    else groups.set(c.run.installationId, [c]);
+  }
+  const queues = [...groups.entries()].sort(([a], [b]) => a - b).map(([, group]) => group);
+  const first = queues.length ? Math.floor(now / TURN_MS) % queues.length : 0;
+  const order = [...queues.slice(first), ...queues.slice(0, first)];
+  const out: T[] = [];
+  for (let i = 0; out.length < candidates.length; i++) {
+    for (const queue of order) if (i < queue.length) out.push(queue[i]);
+  }
+  return out;
+}
+
 /**
  * One reconciliation pass. `rows` is the union the handler already holds (active `queued` rows +
- * a recent page of `timed_out` rows); ordering, caps and the GitHub confirmation happen here.
+ * the recent `timed_out` rows); ordering, caps and the GitHub confirmation happen here.
  *
- * Oldest row first: under a backlog GitHub assigns a new runner to the OLDEST matching queued job
- * anyway, so recovering in that order means each replacement VM is most likely to be handed the
- * very job it was minted for (no further reshuffle to repair).
+ * Within an installation, rows not checked before come first, so every row gets its
+ * turn. Then oldest row first: under a backlog GitHub assigns a new runner
+ * to the OLDEST matching queued job anyway, so recovering in that order means each replacement VM is most
+ * likely to be handed the very job it was minted for (no further reshuffle to repair).
+ * Installations take turns (see {@link takeTurns}), so the per-sweep caps are shared between them.
  *
  * Returns the dedupe keys of requeued rows so the handler can exclude them from this sweep's
  * ghost-closing dispositions — the fresh `queued` row must not be immediately re-closed by the
  * clock that was running on its previous life.
  *
- * A GitHub read failure aborts the pass (logged) rather than hammering a rate-limited API; the
- * next sweep retries. Everything is idempotent: the row reset is fenced (cooldown + cap) and the
- * SQS message reuses Ingest's dedupe key.
+ * GitHub access, tokens and rate limits are per installation, so a failed read or row reset ends
+ * that INSTALLATION's part of the sweep (logged); the others carry on and the next sweep retries.
+ * Only a failed send to the shared provisioning queue ends the whole sweep. Everything is
+ * idempotent: the row reset is fenced (cooldown + cap) and the SQS message reuses Ingest's dedupe
+ * key.
  */
 export async function reconcileStrandedJobs(
   deps: ReconcileDeps,
@@ -212,11 +281,30 @@ export async function reconcileStrandedJobs(
     const verdict = requeueEligibility(run, liveMicrovmIds, cfg, now);
     if (verdict.eligible) candidates.push({ key, run });
   }
-  candidates.sort((a, b) => Date.parse(a.run.createdAt) - Date.parse(b.run.createdAt));
+  const checkedAt = (run: RunRecord) => (run.notQueuedAt ? Date.parse(run.notQueuedAt) : 0);
+  candidates.sort(
+    (a, b) =>
+      checkedAt(a.run) - checkedAt(b.run) ||
+      Date.parse(a.run.createdAt) - Date.parse(b.run.createdAt),
+  );
   result.candidates = candidates.length;
+  const failedInstallations = new Set<number>();
+
+  /** Best effort: without the mark, the row is only checked again sooner. */
+  const rest = (run: RunRecord) =>
+    deps.markNotQueued(run).catch((err) =>
+      deps.log({
+        msg: 'reconciler: could not record that the job is not queued',
+        runId: run.runId,
+        jobId: run.jobId,
+        repo: run.repoFullName,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
 
   const cooldownFloor = new Date(now - cfg.requeueGraceMs).toISOString();
-  for (const { key, run } of candidates) {
+  for (const { key, run } of takeTurns(candidates, now)) {
+    if (failedInstallations.has(run.installationId)) continue;
     if (result.requeued >= cfg.maxRequeuesPerSweep || result.checked >= cfg.maxChecksPerSweep) {
       deps.log({
         msg: 'reconciler sweep cap reached — remaining candidates deferred to the next sweep',
@@ -233,13 +321,15 @@ export async function reconcileStrandedJobs(
       probe = await deps.jobStatus(run);
     } catch (err) {
       deps.log({
-        msg: 'reconciler GitHub job check failed — pass aborted, retried next sweep',
+        msg: "reconciler GitHub job check failed — this installation's pass aborted, retried next sweep",
+        installationId: run.installationId,
         runId: run.runId,
         jobId: run.jobId,
         repo: run.repoFullName,
         error: err instanceof Error ? err.message : String(err),
       });
-      break;
+      failedInstallations.add(run.installationId);
+      continue;
     }
 
     if (!probe) {
@@ -249,6 +339,7 @@ export async function reconcileStrandedJobs(
         jobId: run.jobId,
         repo: run.repoFullName,
       });
+      await rest(run);
       continue;
     }
     if (probe.status !== 'queued') {
@@ -261,6 +352,7 @@ export async function reconcileStrandedJobs(
         repo: run.repoFullName,
         githubStatus: probe.status,
       });
+      await rest(run);
       continue;
     }
     const queuedForMs = now - probe.createdAt;
@@ -286,7 +378,21 @@ export async function reconcileStrandedJobs(
     }
 
     const attempt = (run.requeueCount ?? 0) + 1;
-    const moved = await deps.requeue(run, requeueReason(queuedForMs, attempt), cooldownFloor);
+    let moved: boolean;
+    try {
+      moved = await deps.requeue(run, requeueReason(queuedForMs, attempt), cooldownFloor);
+    } catch (err) {
+      deps.log({
+        msg: "reconciler: row reset failed — this installation's pass aborted, retried next sweep",
+        installationId: run.installationId,
+        runId: run.runId,
+        jobId: run.jobId,
+        repo: run.repoFullName,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      failedInstallations.add(run.installationId);
+      continue;
+    }
     if (!moved) {
       // Fences refused: another writer advanced the row, the cooldown is still running, or the
       // cap was hit between read and write. All benign — do NOT enqueue, the row did not reset.

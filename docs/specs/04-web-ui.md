@@ -174,8 +174,8 @@ adding an endpoint is not a CloudFormation change and the whole table is unit-te
 | `GET /auth/callback` | Exchange code, mint session cookie | ✅ |
 | `POST /auth/logout` | Clear the session cookie | ✅ |
 | `GET /api/me` | Session introspection (login, installations, expiry) | ✅ |
-| `GET /api/installations` | List installations the caller can admin | ✅ |
-| `GET /api/repos?installation=<id>` | List repos + compat rollup | ✅ |
+| `GET /api/installations` | List installations the caller has access to | ✅ |
+| `GET /api/repos?installation=<id>` | List the repos the caller may read + compat rollup. `canConfigure` says whether they may change each one | ✅ |
 | `PATCH /api/repos/{repoId}` | Set `enabled`, `mode`, `defaultFlavor` (a flavor name, or `null` to clear the override), `flavorMap`, `rewriteEnabled` | ✅ |
 | `GET /api/repos/{repoId}/workflows` | Parsed workflows + routing + compat + **live platform readiness** per job (ADR-051) | ✅ |
 | `POST /api/repos/{repoId}/rescan` | Enqueue a Discovery scan | ✅ |
@@ -184,11 +184,11 @@ adding an endpoint is not a CloudFormation change and the whole table is unit-te
 | `GET /api/runs/{repoId}/{runId}/{jobId}` | Run detail + derived duration/cost | ✅ |
 | `GET /api/runs/{repoId}/{runId}/{jobId}/logs` | Tail CloudWatch logs (`nextToken` or `since`) | ✅ |
 | `GET /api/unclaimed` | Jobs the claim gate refused (`repo`, `limit`, `cursor`), plus the **live** runner-label allowlist (ADR-050) | ✅ |
-| `GET /api/flavors` | Catalog + per-flavor image availability + **live readiness reconciliation** (ADR-051). With `?installation=<id>`: also the installation's custom flavors in every state (each row carries `routable`) plus the smoke workflow YAML the operator must commit | ✅ |
-| `POST /api/flavors?installation=<id>` | Register a custom flavor (ADR-040). Body carries the **base** name; the `custom-` prefix is server-added. Refuses a built-in name/label collision and a description advertising a vCPU shape (ADR-038). Registers as `pending` — never routable on creation | ✅ M5 |
+| `GET /api/flavors` | Catalog + per-flavor image availability + **live readiness reconciliation** (ADR-051). With `?installation=<id>`: also the installation's custom flavors in every state (each row carries `routable`; `imageArn` and `validationReason` only when `canManageFlavors` is true) plus the smoke workflow YAML the operator must commit | ✅ |
+| `POST /api/flavors?installation=<id>` | Register a custom flavor (ADR-040). Body carries the **base** name; the `custom-` prefix is server-added. Refuses a built-in name/label collision, an image not named `lca-<installationId>-…` (ADR-069) and a description advertising a vCPU shape (ADR-038). Registers as `pending` — never routable on creation | ✅ M5 |
 | `POST /api/flavors/preview?installation=<id>` | Static-gate + rate **preview** for a proposed flavor — writes nothing, probes nothing. A pass is explicitly **not** validation | ✅ M5 |
 | `DELETE /api/flavors/{name}?installation=<id>` | Remove a custom flavor | ✅ M5 |
-| `POST /api/flavors/{name}/revalidate?installation=<id>` | Manual re-validate (ADR-041); an `imageArn` in the body atomically repoints the image and resets to `pending`. Returns `validationTriggered: false` while the smoke-run λ is undeployed | ✅ M5 · trigger only |
+| `POST /api/flavors/{name}/revalidate?installation=<id>` | Manual re-validate (ADR-041); an `imageArn` in the body atomically repoints the image and resets to `pending`, under the same image-name rule (ADR-069). Returns `validationTriggered: false` while the smoke-run λ is undeployed | ✅ M5 · trigger only |
 | `GET /api/health` | Dashboard aggregates + stuck-run detection + cost sample (`cost.jobs` — run rows are per-job, so a matrix workflow contributes one each; the denominator and mean are per job, not per workflow run) | ✅ |
 | `GET /api/settings` | Env identity, verified App linkage, runner labels + **live catalog reconciliation** (ADR-051), webhook health | ✅ |
 | `PUT /api/settings/runner-labels` | Replace the claimed runner labels (`dryRun` returns impact only) | ✅ |
@@ -205,7 +205,7 @@ adding an endpoint is not a CloudFormation change and the whole table is unit-te
 Run paths carry `repoId` because the run row's key is the `(repoId, runId, jobId)`
 idempotency triple (ADR-009) — the API mirrors the storage key rather than adding a lookup.
 Every `/api/*` route requires a session; repo-scoped routes additionally require
-`?installation=<id>` and check the session's grant for it.
+`?installation=<id>` and check the caller's access to that repo ([Auth](#auth)).
 
 Responses are JSON; log endpoints paginate via CloudWatch tokens (no log bodies in Dynamo).
 CloudWatch stops issuing `nextToken` once a filter is caught up, so the log endpoint also
@@ -216,7 +216,9 @@ group does not exist, or the microVM has no log stream yet.
 
 The run's stream is **resolved to its exact name** before it is read (ADR-048). One per-env
 group holds one stream per microVM, named `<YYYY/MM/DD>[<imageVersion>]<microvmId>` — the id
-is a **suffix**, so `logStreamNamePrefix: microvmId` matches nothing. The reader scans
+is a **suffix**, so `logStreamNamePrefix: microvmId` matches nothing. The run row carries the
+image version and launch time, so the reader looks the full name up directly. For rows from
+before those were stored it scans
 `DescribeLogStreams` bounded by the run's date (and the next day, for a launch across midnight
 UTC), then falls back to a recency-ordered scan whenever those date scans could not rule the
 stream out — no usable date, a scan the call budget truncated, or a date prefix that listed no
@@ -247,7 +249,7 @@ a silent restart from the head page: the client's recovery is to drop it and ref
 (`test/mgmt-cursor-scope.test.mjs`).
 
 `GET /api/health` counts are **platform-wide** (the status index is not per-installation),
-while `stuck` and every run list are filtered to the session's installations. Counts follow
+while `stuck` and every run list are filtered to the repos the caller may read. Counts follow
 `LastEvaluatedKey` for up to 10 pages and set `countsExact: false` when that budget is spent,
 so a large history reads as a labelled lower bound rather than a wrong total.
 
@@ -466,13 +468,14 @@ stay in the control plane, behind one function whose only caller is the console 
 
 ### Who may change platform settings
 
-Installation admin rights are **not** sufficient. GitHub answers "may this person administer
-this installation", which is right for repo config but wrong here: one environment can host
+Repo admin rights are **not** sufficient. GitHub answers "may this person administer this
+repo", which is right for repo config but wrong here: one environment can host
 several installations, and any one admin could otherwise re-point the whole platform's
 credentials or stop every other tenant's jobs from being claimed. GitHub has no notion of
 "admin of this deployment", so the platform keeps an explicit allow-list —
-`/lca/<env>/config/platform-admins`, comma-separated GitHub logins — checked by
-`canAdminPlatform`. It **fails closed**: an unset or empty list authorizes nobody, and the API
+`/lca/<env>/config/platform-admins`, comma-separated numeric GitHub user ids — checked by
+`canAdminPlatform`. It **fails closed**: a list that is unset, empty, or has an entry that is not
+an id (such as a login) authorizes nobody, and the API
 says so instead of granting authority to the first person who logs in. Settings stays readable
 regardless, so a fresh environment can still show its state.
 
@@ -716,17 +719,32 @@ GitHub-OAuth-only with a stateless signed session — **ADR-022**. Summary:
 
 - `/auth/login` → GitHub authorize with an HMAC-signed `state` nonce that is also set as a
   short-lived `HttpOnly` cookie; the callback requires both to agree.
-- The callback exchanges the code for a **user** token, resolves identity (`/user`) and
-  authorization (`/user/installations`), then **discards the token** — it never enters the
+- The callback exchanges the code for a **user** token, resolves identity (`/user`) and the
+  person's permission on each repo (`/user/installations` and
+  `/user/installations/{id}/repositories`), then **discards the token** — it never enters the
   cookie or any store.
+- Only people in `/lca/<env>/config/console-user-ids` (numeric GitHub user ids) may sign in. The
+  list is checked on every request, and an unset list lets nobody in.
 - Session = `base64url(json).base64url(HMAC-SHA256)` in an `HttpOnly; Secure;
   SameSite=Lax` cookie, TTL 8 h, signed with `/lca/<env>/mgmt/session-secret` (SSM
   SecureString, created out-of-band per ADR-008).
-- Authorization is a single predicate, `canAdminInstallation`, applied at two choke points
-  (repo resolution, run resolution) plus list filtering. GitHub's own access decision is
-  the source of truth; the platform never interprets org roles. Run resolution can only
-  check the grant AFTER reading the row, so a foreign run answers **404 (identical to
-  missing)** — not 403 — to avoid an existence oracle on guessed run ids.
+- A request other than a GET with an `Origin` header that is not `PUBLIC_ORIGIN` answers 403.
+- Authorization is per repo (**ADR-068**). The permissions read at sign-in are stored in one
+  DynamoDB row per person for 8 hours and read on every request; the cookie carries none. A
+  request without a usable row answers 401, which shows the sign-in prompt.
+
+  | To | The person needs |
+  |---|---|
+  | See a repo, its workflows, runs, logs, unclaimed jobs and reports | `pull` on the repo |
+  | Change its settings, re-scan it, open a rewrite PR | `admin` on the repo |
+  | Register, preview, re-validate or delete custom flavors | to own the personal account, or to be a platform admin with access to the installation |
+  | Change platform settings | to be in `config/platform-admins` |
+
+  It is applied at two choke points (`authorizeRepo`, `gateRunRecord`) plus list filtering, always
+  on the installation id and repo id together. A repo or run the person cannot read answers
+  **404 (identical to missing)**, and `?repo=` lists answer one empty page for it. GitHub's own access decision is the source of truth; the
+  platform never interprets org roles.
+- If GitHub's answer at sign-in is incomplete, the callback answers 503 and stores nothing.
 - A user with **zero installations** still gets a session (with an empty grant list) so the
   Setup screen is reachable for first-run onboarding — the empty list authorizes nothing:
   repo routes answer 403, run routes 404 (the deny-as-not-found rule above), every list is
@@ -795,7 +813,7 @@ GitHub-OAuth-only with a stateless signed session — **ADR-022**. Summary:
   the exact credential + label paths (specifically *not* the console session key or the image
   ARNs). Two code paths use the DynamoDB write: repo config patches, and the ADR-037
   installation index repair (`gsi1pk`/`gsi1sk` on an installation the session already holds a
-  grant for).
+  grant for). Sign-in also writes the person's grant row (ADR-068).
 - **Input allow-listing**: config bodies are validated field-by-field; unknown fields are a
   400, so a run's status/microVM id can't be patched through the config endpoint.
 - **Auditability**: config writes stamp `updatedBy` (GitHub login) + `updatedAt` on the repo

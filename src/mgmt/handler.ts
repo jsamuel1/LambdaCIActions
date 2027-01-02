@@ -10,16 +10,22 @@ import {
   SESSION_COOKIE,
   OAUTH_STATE_COOKIE,
   SESSION_TTL_SECONDS,
-  canAdminInstallation,
   canAdminPlatform,
+  canAdminRepo,
+  canManageFlavors,
+  canReadRepo,
+  hasReadableRepo,
+  canSeeInstallation,
+  canUseConsole,
   grantedInstallationIds,
   decodeSession,
   encodeSession,
   parseCookies,
-  parsePlatformAdmins,
+  parseUserIds,
   serializeCookie,
   signState,
   verifyState,
+  type RepoAccess,
   type SessionPayload,
 } from './session.js';
 import {
@@ -38,6 +44,7 @@ import {
   toSecretStatus,
   type AppInstallationView,
   type LabelImpactView,
+  type RepoView,
   type RunView,
   type SettingsView,
   type WebhookDeliveryView,
@@ -117,7 +124,7 @@ import {
   proposeSpec,
   rateLimit,
 } from './nl-report.js';
-import { fetchRunLogs } from './logs.js';
+import { fetchRunLogs, launchOf } from './logs.js';
 import {
   countRunsByStatus,
   getRun,
@@ -143,6 +150,7 @@ import { appendAudit, getWebhookHeartbeat, listAudit } from '../shared/config-st
 // control plane's claim decision (spec 04 § Settings).
 import { isRepoOptedOut } from '../ingest/filter.js';
 import { listWorkflowAnalyses } from '../shared/workflow-store.js';
+import { getGrants, putGrants, type InstallationGrant } from '../shared/grant-store.js';
 import { getParam, paramExists } from '../shared/ssm.js';
 import { assertNoSecrets, scrubForOperator } from '../shared/redact.js';
 import type { AppcfgResult } from '../appcfg/broker-core.js';
@@ -150,6 +158,8 @@ import {
   OAUTH_AUTHORIZE_URL,
   exchangeOauthCode,
   getOauthUser,
+  githubErrorStatus,
+  listUserInstallationRepos,
   listUserInstallations,
 } from '../shared/github-app.js';
 import type {
@@ -169,9 +179,9 @@ import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
  *
  * Plane boundary (docs/ARCHITECTURE.md): this handler is **read-mostly management**. It
  * reads run/install/workflow rows and CloudWatch logs, and writes ONLY repo config
- * (mode / enabled / flavor map). It cannot mint GitHub app tokens for repo content, launch
- * or terminate microVMs, or transition runs — the control plane owns those (enforced in
- * IAM by MgmtStack, not just here).
+ * (mode / enabled / flavor map), custom flavors and its own users' grants. It cannot mint
+ * GitHub app tokens for repo content, launch or terminate microVMs, or transition runs — the
+ * control plane owns those (enforced in IAM by MgmtStack, not just here).
  *
  * Secret handling: the ONLY secrets it reads are its own OAuth client secret and session
  * signing key. Every other SSM path is probed for **presence only** via
@@ -246,6 +256,8 @@ const DISCOVERY_QUEUE_URL = process.env.DISCOVERY_QUEUE_URL ?? '';
 const RUNNER_LABELS_PARAM = process.env.RUNNER_LABELS_PARAM ?? `${SSM_PREFIX}/config/runner-labels`;
 const PLATFORM_ADMINS_PARAM =
   process.env.PLATFORM_ADMINS_PARAM ?? `${SSM_PREFIX}/config/platform-admins`;
+const CONSOLE_USERS_PARAM =
+  process.env.CONSOLE_USERS_PARAM ?? `${SSM_PREFIX}/config/console-user-ids`;
 /**
  * The App-config broker (ADR-034). The Mgmt λ holds `lambda:InvokeFunction` on this ARN and
  * nothing else — no App PEM read, no `ssm:PutParameter` on any secret path.
@@ -360,14 +372,20 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   const { route } = result.match;
   const cookies = parseCookies(cookieHeader(event));
 
+  // A browser names the calling page's origin on every request that changes something, and only
+  // the console's own pages may make one. Clients that are not browsers send no Origin.
+  const origin = event.headers?.origin ?? event.headers?.Origin;
+  if (method !== 'GET' && origin !== undefined && origin !== PUBLIC_ORIGIN) {
+    return toResult(problem(403, 'requests must come from the console itself'));
+  }
+
   try {
     // Auth routes run before session verification (they establish it).
     if (route.id === 'authLogin') return toResult(await handleLogin());
     if (route.id === 'authCallback') return toResult(await handleCallback(event, cookies));
     if (route.id === 'authLogout') {
       // Logout clears the cookie only; it is intentionally session-agnostic (works on an
-      // already-expired session). `SameSite=Lax` blocks cross-site POSTs, so a forced
-      // logout cannot be triggered from another origin.
+      // already-expired session). The Origin check above applies to it too.
       return toResult(
         json(200, { ok: true }, { cookies: [serializeCookie(SESSION_COOKIE, '', { clear: true })] }),
       );
@@ -376,6 +394,16 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     const secret = await getParam(SESSION_SECRET_PARAM);
     const session = decodeSession(cookies[SESSION_COOKIE], secret);
     if (!session) return toResult(problem(401, 'not authenticated'));
+    // On every request, so that taking someone off the list ends the session they have.
+    if (!canUseConsole(session.userId, await consoleUserIds())) {
+      return toResult(
+        problem(403, 'this account may not use the console'),
+      );
+    }
+    // No usable row means signing in again, which writes a fresh one (ADR-068).
+    const grants = await getGrants(session.userId);
+    if (!grants) return toResult(problem(401, 'not authenticated'));
+    session.installations = grants;
 
     return toResult(await route_(result.match, event, session, secret));
   } catch (err) {
@@ -404,6 +432,11 @@ function cookieHeader(event: APIGatewayProxyEventV2): string | undefined {
 
 // ---- auth ------------------------------------------------------------------
 
+/** Who may use the console. A read failure is an empty list, which lets nobody in. */
+async function consoleUserIds(): Promise<number[]> {
+  return parseUserIds(await getParam(CONSOLE_USERS_PARAM).catch(() => undefined));
+}
+
 function redirectUri(): string {
   if (!PUBLIC_ORIGIN) throw new Error('PUBLIC_ORIGIN not configured for the mgmt API');
   return `${PUBLIC_ORIGIN}/auth/callback`;
@@ -431,10 +464,53 @@ async function handleLogin(): Promise<Reply> {
   };
 }
 
+/** Budget for all of a sign-in's GitHub requests together, inside the 29 s API limit. */
+const SIGN_IN_TIMEOUT_MS = 25_000;
+
 /**
- * OAuth callback: verify state, exchange the code, resolve the operator's installations
- * from GitHub, and mint the signed session cookie. The user token is discarded here
- * (ADR-022) — authorization is frozen into the session for its TTL.
+ * Read from GitHub which repos this person may read and administer (ADR-068). Throws unless the
+ * answer is complete, except for an installation GitHub will not open: that one gets no repos.
+ */
+async function collectGrants(
+  userToken: string,
+  userId: number,
+  signal: AbortSignal,
+): Promise<InstallationGrant[]> {
+  const grants: InstallationGrant[] = [];
+  for (const inst of await listUserInstallations(userToken, signal)) {
+    let repos: Awaited<ReturnType<typeof listUserInstallationRepos>> = [];
+    if (!inst.suspended) {
+      try {
+        repos = await listUserInstallationRepos(userToken, inst.installationId, signal);
+      } catch (err) {
+        const status = githubErrorStatus(err);
+        // GitHub also answers 403 when it limits the request rate, which is no answer at all.
+        if ((status !== 403 && status !== 404) || /rate limit/i.test(errMsg(err))) throw err;
+        console.warn(
+          JSON.stringify({
+            msg: 'installation repos not readable at sign-in',
+            installationId: inst.installationId,
+            status,
+          }),
+        );
+      }
+    }
+    const readable = repos.filter((r) => r.read);
+    grants.push({
+      installationId: inst.installationId,
+      accountLogin: inst.accountLogin,
+      ownAccount: inst.accountType === 'User' && inst.accountId === userId,
+      read: readable.map((r) => r.repoId),
+      admin: readable.filter((r) => r.admin).map((r) => r.repoId),
+    });
+  }
+  return grants;
+}
+
+/**
+ * OAuth callback: verify state, exchange the code, store what GitHub says this person may see and
+ * change, and mint the signed session cookie. The user token is discarded here (ADR-022), so that
+ * answer stands until the next sign-in.
  */
 async function handleCallback(
   event: APIGatewayProxyEventV2,
@@ -452,40 +528,61 @@ async function handleCallback(
     getParam(OAUTH_CLIENT_ID_PARAM),
     getParam(OAUTH_CLIENT_SECRET_PARAM),
   ]);
+  const signal = AbortSignal.timeout(SIGN_IN_TIMEOUT_MS);
   const userToken = await exchangeOauthCode({
     clientId,
     clientSecret,
     code: q.code,
     redirectUri: redirectUri(),
+    signal,
   });
-  const [user, installs] = await Promise.all([
-    getOauthUser(userToken),
-    listUserInstallations(userToken),
-  ]);
-  if (installs.length === 0) {
-    // Authenticated but authorized for nothing — send them to the install flow. A session
-    // IS minted (with an empty installation list) or the Setup screen would be unreachable:
-    // without a cookie `/api/me` answers 401 and the SPA renders the login prompt again,
-    // trapping a first-run operator (who has not installed the App yet — the M4 exit
-    // criterion starts there) in a login loop. An empty grant list authorizes nothing:
-    // `canAdminInstallation` is false for every id, so all repo/run routes answer 403 and
-    // every list is empty. Re-login after installing picks up the new grant.
-    const empty = encodeSession({ login: user.login, installations: [] }, secret);
+  const user = await getOauthUser(userToken, signal);
+  if (!canUseConsole(user.id, await consoleUserIds())) {
+    // The id, so that the owner can see who tried and can add them. Ids are public.
+    console.warn(JSON.stringify({ msg: 'console sign-in refused', userId: user.id }));
     return {
-      statusCode: 302,
-      raw: '',
-      headers: { Location: `${PUBLIC_ORIGIN}/#/setup?reason=no-installations` },
-      cookies: [
-        serializeCookie(SESSION_COOKIE, empty, { maxAgeSeconds: SESSION_TTL_SECONDS }),
-        serializeCookie(OAUTH_STATE_COOKIE, '', { clear: true }),
-      ],
+      ...problem(403, 'this account may not use the console'),
+      cookies: [serializeCookie(OAUTH_STATE_COOKIE, '', { clear: true })],
     };
   }
-  const token = encodeSession({ login: user.login, installations: installs }, secret);
+  console.log(JSON.stringify({ msg: 'console sign-in', userId: user.id }));
+  let grants: InstallationGrant[];
+  try {
+    grants = await collectGrants(userToken, user.id, signal);
+  } catch (err) {
+    console.error(
+      JSON.stringify({ msg: 'sign-in access read failed', error: scrubForOperator(errMsg(err)) }),
+    );
+    return {
+      ...problem(503, 'could not read your access from GitHub; try again'),
+      cookies: [serializeCookie(OAUTH_STATE_COOKIE, '', { clear: true })],
+    };
+  }
+  await putGrants(user.id, grants, SESSION_TTL_SECONDS);
+  console.log(
+    JSON.stringify({
+      msg: 'console access stored',
+      userId: user.id,
+      installations: grants.map((g) => ({
+        installationId: g.installationId,
+        read: g.read.length,
+        admin: g.admin.length,
+      })),
+    }),
+  );
+  // With no installations the person goes to the install flow. A session IS still minted, or the
+  // Setup screen would be unreachable: without a cookie `/api/me` answers 401 and the SPA renders
+  // the login prompt again, trapping a first-run operator (who has not installed the App yet — the
+  // M4 exit criterion starts there) in a login loop. An empty grant list authorizes nothing: all
+  // repo routes answer 403, run routes 404, and every list is empty. Signing in again after
+  // installing picks up the new access.
+  const token = encodeSession({ userId: user.id, login: user.login, installations: [] }, secret);
   return {
     statusCode: 302,
     raw: '',
-    headers: { Location: `${PUBLIC_ORIGIN}/#/` },
+    headers: {
+      Location: `${PUBLIC_ORIGIN}/#/${grants.length ? '' : 'setup?reason=no-installations'}`,
+    },
     cookies: [
       serializeCookie(SESSION_COOKIE, token, { maxAgeSeconds: SESSION_TTL_SECONDS }),
       serializeCookie(OAUTH_STATE_COOKIE, '', { clear: true }),
@@ -507,7 +604,10 @@ async function route_(
     case 'me':
       return json(200, {
         login: session.login,
-        installations: session.installations,
+        installations: session.installations.map(({ installationId, accountLogin }) => ({
+          installationId,
+          accountLogin,
+        })),
         expiresAt: new Date(session.exp * 1000).toISOString(),
       });
 
@@ -516,7 +616,7 @@ async function route_(
       // (by primary key) and repaired — ADR-037. The filter below is unchanged: reconcile
       // can only surface installations this session was already authorized for.
       const all = await listInstallations(grantedInstallationIds(session));
-      const visible = all.filter((i) => canAdminInstallation(session, i.installationId));
+      const visible = all.filter((i) => canSeeInstallation(session, i.installationId));
       return json(200, {
         installations: visible.map((i) => ({
           installationId: i.installationId,
@@ -532,19 +632,21 @@ async function route_(
     case 'listRepos': {
       const installationId = asPositiveInt(q.installation);
       if (!installationId) return problem(400, 'installation query param required');
-      if (!canAdminInstallation(session, installationId)) return problem(403, 'forbidden');
-      const repos = await listRepos(installationId);
+      if (!canSeeInstallation(session, installationId)) return problem(403, 'forbidden');
+      const repos = (await listRepos(installationId)).filter((r) =>
+        canReadRepo(session, installationId, r.repoId),
+      );
       const withRollup = await Promise.all(
         repos.map(async (r) => ({
-          ...toRepoView(r),
-          compat: rollupCompat(await listWorkflowAnalyses(r.repoId)),
+          ...repoViewFor(session, r),
+          compat: rollupCompat(await listWorkflowAnalyses(r.installationId, r.repoId)),
         })),
       );
       return json(200, { repos: withRollup });
     }
 
     case 'patchRepo': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'admin');
       if ('reply' in repo) return repo.reply;
       const raw = bodyOf(event);
       if (raw === undefined) return problem(400, 'body is not valid JSON');
@@ -585,13 +687,13 @@ async function route_(
           ),
         );
       }
-      return json(200, { repo: toRepoView(updated) });
+      return json(200, { repo: repoViewFor(session, updated) });
     }
 
     case 'listWorkflows': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'read');
       if ('reply' in repo) return repo.reply;
-      const analyses = await listWorkflowAnalyses(repo.record.repoId);
+      const analyses = await listWorkflowAnalyses(repo.record.installationId, repo.record.repoId);
       // Reconciled against the LIVE control plane, not just the catalog (ADR-051). A route to a
       // flavor whose label is absent from the live allowlist, or whose image is unpublished, is
       // not runnable however green its stored compat is — which is exactly what this repo's
@@ -599,7 +701,7 @@ async function route_(
       const readiness = await flavorReadinessOrUndefined();
       const workflows = analyses.map((a) => toWorkflowViewWithReadiness(a, readiness));
       return json(200, {
-        repo: toRepoView(repo.record),
+        repo: repoViewFor(session, repo.record),
         compat: rollupCompat(analyses),
         workflows,
         /** Jobs routing somewhere the live control plane cannot run. */
@@ -610,7 +712,7 @@ async function route_(
     }
 
     case 'rescanRepo': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'admin');
       if ('reply' in repo) return repo.reply;
       if (!DISCOVERY_QUEUE_URL) return problem(503, 'discovery queue not configured');
       await enqueueRescan(repo.record);
@@ -621,13 +723,13 @@ async function route_(
     }
 
     case 'getFlavorMap': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'read');
       if ('reply' in repo) return repo.reply;
       return json(200, { flavorMap: repo.record.flavorMap ?? {} });
     }
 
     case 'putFlavorMap': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'admin');
       if ('reply' in repo) return repo.reply;
       const raw = bodyOf(event);
       if (raw === undefined) return problem(400, 'body is not valid JSON');
@@ -656,13 +758,13 @@ async function route_(
     }
 
     case 'rewritePreview': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'read');
       if ('reply' in repo) return repo.reply;
-      return rewritePreviewRoute(repo.record);
+      return rewritePreviewRoute(session, repo.record);
     }
 
     case 'rewritePr': {
-      const repo = await authorizeRepo(session, match, q);
+      const repo = await authorizeRepo(session, match, q, 'admin');
       if ('reply' in repo) return repo.reply;
       // Both gates are re-checked HERE so the API refuses with a specific 409 instead of
       // enqueuing work the rewrite λ will silently drop. The λ re-checks them anyway (it is
@@ -724,6 +826,7 @@ async function route_(
         microvmId: run.record.microvmId,
         // Bounds the stream-name resolution scan to the run's own date (src/mgmt/logs.ts).
         runCreatedAt: run.record.createdAt,
+        launch: launchOf(run.record),
         limit: parseLimit(q.limit, 200, 1000),
         nextToken: q.nextToken,
         // `since` is the client's tail watermark: the newest event timestamp it already
@@ -764,7 +867,7 @@ async function route_(
       }
       const scoped = asPositiveInt(q.installation);
       if (scoped !== undefined) {
-        if (!canAdminInstallation(session, scoped)) return problem(403, 'forbidden');
+        if (!canSeeInstallation(session, scoped)) return problem(403, 'forbidden');
         // A failed read is NOT an empty catalog, and the response must not let a client conflate
         // them. Collapsing both to `[]` would show an operator who just registered a flavor an
         // empty list during a DynamoDB blip — inviting them to register it again (a 409 at best,
@@ -786,8 +889,15 @@ async function route_(
         // `Runnable: unchecked` forever, so the ADR-051 surface never appears on the very path an
         // onboarded installation uses.
         const snapshot = await controlPlaneSnapshot();
+        const canManage = canManageFlavors(session, scoped, await platformAdminIds());
+        const flavors = buildFlavorViews(snapshot.imagePublished, custom ?? []);
         return json(200, {
-          flavors: buildFlavorViews(snapshot.imagePublished, custom ?? []),
+          // Which image a flavor boots, and what its smoke run said, are for those who manage it.
+          flavors: canManage
+            ? flavors
+            : flavors.map(({ imageArn: _arn, validationReason: _reason, ...f }) => f),
+          /** Whether THIS session may register, re-validate or delete flavors here. */
+          canManageFlavors: canManage,
           // `ok` = the installation's custom rows were read (possibly genuinely none);
           // `degraded` = they could not be read, so the rows above are built-ins ONLY and the
           // absence of a custom flavor here is not evidence that it does not exist.
@@ -927,7 +1037,7 @@ async function listRunsRoute(
   const now = new Date();
   const installationIds = grantedInstallationIds(session);
   const visible = (runs: RunRecord[]): RunRecord[] =>
-    runs.filter((r) => canAdminInstallation(session, r.installationId));
+    runs.filter((r) => canReadRepo(session, r.installationId, r.repoId));
 
   if (q.repo !== undefined) {
     const repoId = asPositiveInt(q.repo);
@@ -945,8 +1055,9 @@ async function listRunsRoute(
     const scope: CursorScope = { view: 'runs:repo', installationIds, repoId, status };
     const opened = openCursor(q.cursor, scope, secret);
     if (!opened.ok) return problem(400, CURSOR_REFUSED);
+    const readable = readableAnywhere(session, repoId);
     const page = await collectVisible(
-      (cursor) => listRunsByRepo(repoId, { limit, cursor }),
+      async (cursor) => (readable ? listRunsByRepo(repoId, { limit, cursor }) : { runs: [] }),
       (runs) => visible(runs).filter((r) => status === undefined || r.status === status),
       limit,
       opened.cursor,
@@ -1040,11 +1151,11 @@ async function enqueueRescan(repo: RepoRecord): Promise<void> {
  * is deliberately not gated on `REWRITE_ENABLED` / `rewriteEnabled`. It reports both gates so
  * the UI can explain why the Apply button is disabled.
  */
-async function rewritePreviewRoute(repo: RepoRecord): Promise<Reply> {
-  const analyses = await listWorkflowAnalyses(repo.repoId);
+async function rewritePreviewRoute(session: SessionPayload, repo: RepoRecord): Promise<Reply> {
+  const analyses = await listWorkflowAnalyses(repo.installationId, repo.repoId);
   const preview = planPreviewFromAnalyses(analyses);
   return json(200, {
-    repo: toRepoView(repo),
+    repo: repoViewFor(session, repo),
     deploymentEnabled: REWRITE_ENABLED,
     repoOptedIn: repo.rewriteEnabled === true,
     canApply: REWRITE_ENABLED && repo.rewriteEnabled === true,
@@ -1065,7 +1176,7 @@ async function healthRoute(session: SessionPayload): Promise<Reply> {
   // the one route a ZERO-grant session (minted at callback time so Setup is reachable)
   // must not see — any GitHub user can complete the OAuth dance; only operators with at
   // least one installation grant get aggregate platform data.
-  if (session.installations.length === 0) return problem(403, 'no installations');
+  if (!hasReadableRepo(session)) return problem(403, 'no installations');
   const counts = {} as Record<RunStatus, number>;
   let exact = true;
   await Promise.all(
@@ -1080,7 +1191,7 @@ async function healthRoute(session: SessionPayload): Promise<Reply> {
   );
   const active: RunRecord[] = activePages
     .flatMap((p) => p.runs)
-    .filter((r) => canAdminInstallation(session, r.installationId));
+    .filter((r) => canReadRepo(session, r.installationId, r.repoId));
   // Cost sample (M5). This costs three ADDITIONAL bounded index queries beyond the ones
   // above, and the Dashboard polls this route every 5 s, so keep the window small: 50 rows
   // per terminal status is enough for a rolling estimate and keeps a polling console from
@@ -1094,7 +1205,7 @@ async function healthRoute(session: SessionPayload): Promise<Reply> {
   );
   const costRuns: RunRecord[] = terminalPages
     .flatMap((p) => p.runs)
-    .filter((r) => canAdminInstallation(session, r.installationId));
+    .filter((r) => canReadRepo(session, r.installationId, r.repoId));
   // Unclaimed jobs (ADR-050). A THIRD axis, deliberately outside `counts`: a refused job is not
   // a run, so it must not move the active count, the error rate, or any cost figure. Bounded and
   // reported as a floor (`unclaimedExact`) like the status counts, so the badge never claims an
@@ -1149,7 +1260,7 @@ async function runReportRoute(
   session: SessionPayload,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  if (session.installations.length === 0) return problem(403, 'no installations');
+  if (!hasReadableRepo(session)) return problem(403, 'no installations');
   const parsed = specFromQuery(q);
   if (!parsed.ok) return problem(400, 'invalid report spec', parsed.errors);
   return json(200, await executeReport(session, parsed.value));
@@ -1182,7 +1293,7 @@ async function executeReport(
        */
       repoCountRead: fetched.repoIdsRead.length,
       /** Restates that scope came from the session, never from the request or a model. */
-      scope: 'operator installations',
+      scope: 'operator repositories',
     },
   };
 }
@@ -1192,7 +1303,7 @@ async function exportReportRoute(
   session: SessionPayload,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  if (session.installations.length === 0) return problem(403, 'no installations');
+  if (!hasReadableRepo(session)) return problem(403, 'no installations');
   const parsed = specFromQuery(q);
   if (!parsed.ok) return problem(400, 'invalid report spec', parsed.errors);
   const spec = parsed.value;
@@ -1253,7 +1364,7 @@ async function askReportRoute(
   session: SessionPayload,
   event: APIGatewayProxyEventV2,
 ): Promise<Reply> {
-  if (session.installations.length === 0) return problem(403, 'no installations');
+  if (!hasReadableRepo(session)) return problem(403, 'no installations');
   if (!nlEnabled()) return problem(503, 'natural-language reports are not enabled');
   const raw = bodyOf(event);
   if (raw === undefined) return problem(400, 'body is not valid JSON');
@@ -1308,7 +1419,7 @@ async function askReportRoute(
     resolved: {
       query: specToQuery(proposal.spec),
       /** Restates that scope came from the session, never from the request or the model. */
-      scope: 'operator installations',
+      scope: 'operator repositories',
     },
   });
 }
@@ -1450,13 +1561,13 @@ async function settingsRoute(session: SessionPayload): Promise<Reply> {
   // Redaction guard (AGENTS.md hard rule). The shape cannot hold a secret, but the strings in
   // it are partly forwarded from GitHub/AWS; fail loudly rather than serve tainted content.
   assertNoSecrets(view, 'GET /api/settings');
-  const isPlatformAdmin = canAdminPlatform(session, parsePlatformAdmins(adminsRaw));
+  const isPlatformAdmin = canAdminPlatform(session, parseUserIds(adminsRaw));
   // Cross-tenant scoping (ADR-035): installation identities and the operator audit trail are
   // not environment-level facts. Settings itself stays readable for everyone so a fresh
   // environment can show its state.
   const scoped = scopeSettingsView(view, {
     isPlatformAdmin,
-    canSeeInstallation: (id) => canAdminInstallation(session, id),
+    canSeeInstallation: (id) => canSeeInstallation(session, id),
   });
   return json(200, {
     ...scoped,
@@ -1632,18 +1743,31 @@ function brokerFailureReply(res: AppcfgResult, failStatus: number, fallback: str
   return problem(failStatus, res.error ?? fallback);
 }
 
+/** Who may change platform settings. A read failure is an empty list, which authorizes nobody. */
+async function platformAdminIds(): Promise<number[]> {
+  return parseUserIds(await getParam(PLATFORM_ADMINS_PARAM, 0).catch(() => undefined));
+}
+
 /**
- * Platform-mutation gate. Distinct from installation admin rights on purpose: these actions
+ * Platform-mutation gate. Distinct from repo admin rights on purpose: these actions
  * affect the whole environment (see `canAdminPlatform`). Fails CLOSED when the allow-list is
  * unset, and says so, so a fresh environment is inert rather than open.
  */
 async function requirePlatformAdmin(session: SessionPayload): Promise<Reply | undefined> {
-  const admins = parsePlatformAdmins(await getParam(PLATFORM_ADMINS_PARAM, 0).catch(() => undefined));
+  const raw = await getParam(PLATFORM_ADMINS_PARAM, 0).catch(() => undefined);
+  const admins = parseUserIds(raw);
+  if (!admins.length && raw?.trim()) {
+    return problem(
+      403,
+      `${PLATFORM_ADMINS_PARAM} has an entry that is not a numeric GitHub user id, so nobody can ` +
+        'change platform settings — set it to comma-separated numeric GitHub user ids',
+    );
+  }
   if (!admins.length) {
     return problem(
       403,
       `no platform administrators are configured — set ${PLATFORM_ADMINS_PARAM} ` +
-        '(comma-separated GitHub logins) to enable platform settings changes',
+        '(comma-separated numeric GitHub user ids) to enable platform settings changes',
     );
   }
   if (!canAdminPlatform(session, admins)) return problem(403, 'not a platform administrator');
@@ -1729,14 +1853,19 @@ function owedValidation(): { token: string; dueAtMs: number } | undefined {
   };
 }
 
-/** Resolve + authorize the `?installation=<id>` scope every custom-flavor route requires. */
-function scopeInstallation(
+/** Resolve + authorize the `?installation=<id>` scope every custom-flavor change requires. */
+async function scopeFlavorManager(
   session: SessionPayload,
   q: Record<string, string | undefined>,
-): { installationId: number } | { reply: Reply } {
+): Promise<{ installationId: number } | { reply: Reply }> {
   const installationId = asPositiveInt(q.installation);
   if (!installationId) return { reply: problem(400, 'installation query param required') };
-  if (!canAdminInstallation(session, installationId)) return { reply: problem(403, 'forbidden') };
+  if (!canSeeInstallation(session, installationId)) return { reply: problem(403, 'forbidden') };
+  if (!canManageFlavors(session, installationId, await platformAdminIds())) {
+    return {
+      reply: problem(403, 'only the account owner or a platform administrator may manage flavors'),
+    };
+  }
   return { installationId };
 }
 
@@ -1756,7 +1885,7 @@ function toCustomFlavorResponse(rec: CustomFlavorRecord): Record<string, unknown
     state: rec.state,
     reason: rec.reason ?? null,
     evidence: rec.evidence ?? null,
-    routable: rec.state === 'valid',
+    routable: routableCustomFlavors([rec]).length === 1,
     usdPerMinute: shapeRatePerMinute(rec.vcpu, rec.memoryMb),
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
@@ -1777,7 +1906,7 @@ async function previewFlavorRoute(
   event: APIGatewayProxyEventV2,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  const scope = scopeInstallation(session, q);
+  const scope = await scopeFlavorManager(session, q);
   if ('reply' in scope) return scope.reply;
 
   const raw = bodyOf(event);
@@ -1816,7 +1945,7 @@ async function registerFlavorRoute(
   event: APIGatewayProxyEventV2,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  const scope = scopeInstallation(session, q);
+  const scope = await scopeFlavorManager(session, q);
   if ('reply' in scope) return scope.reply;
 
   const raw = bodyOf(event);
@@ -1894,7 +2023,7 @@ async function deleteFlavorRoute(
   match: RouteMatch,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  const scope = scopeInstallation(session, q);
+  const scope = await scopeFlavorManager(session, q);
   if ('reply' in scope) return scope.reply;
   const name = match.params.name;
   if (!name) return problem(400, 'flavor name required');
@@ -1936,13 +2065,13 @@ async function revalidateFlavorRoute(
   match: RouteMatch,
   q: Record<string, string | undefined>,
 ): Promise<Reply> {
-  const scope = scopeInstallation(session, q);
+  const scope = await scopeFlavorManager(session, q);
   if ('reply' in scope) return scope.reply;
   const name = match.params.name;
   if (!name) return problem(400, 'flavor name required');
 
   const raw = bodyOf(event);
-  const parsed = validateRevalidateBody(raw === undefined ? {} : raw);
+  const parsed = validateRevalidateBody(raw === undefined ? {} : raw, scope.installationId);
   if (!parsed.ok) return problem(400, 'invalid re-validate body', parsed.errors);
 
   const existing = await getCustomFlavor(scope.installationId, name);
@@ -2102,8 +2231,8 @@ export async function collectImpactRepos(
   installs: { installationId: number; deleted?: boolean }[],
   listReposFor: (installationId: number) => Promise<RepoRecord[]>,
   cap = MAX_IMPACT_REPOS,
-): Promise<{ repoId: number; repoFullName: string }[]> {
-  const repos: { repoId: number; repoFullName: string }[] = [];
+): Promise<{ installationId: number; repoId: number; repoFullName: string }[]> {
+  const repos: { installationId: number; repoId: number; repoFullName: string }[] = [];
   for (const inst of installs) {
     if (inst.deleted) continue;
     if (repos.length > cap) break;
@@ -2114,7 +2243,7 @@ export async function collectImpactRepos(
     // in step, exactly as `buildLabelImpact` mirrors `shouldClaim`.
     for (const r of list) {
       if (isRepoOptedOut(r)) continue;
-      repos.push({ repoId: r.repoId, repoFullName: r.repoFullName });
+      repos.push({ installationId: inst.installationId, repoId: r.repoId, repoFullName: r.repoFullName });
     }
   }
   return repos;
@@ -2157,7 +2286,7 @@ async function labelImpact(
   const withAnalyses = await Promise.all(
     scanned.map(async (r) => ({
       ...r,
-      analyses: (await listWorkflowAnalyses(r.repoId).catch(() => [])) as WorkflowAnalysisRecord[],
+      analyses: (await listWorkflowAnalyses(r.installationId, r.repoId).catch(() => [])) as WorkflowAnalysisRecord[],
     })),
   );
   return buildLabelImpact(current, proposed, withAnalyses, {
@@ -2471,7 +2600,7 @@ async function listRefusalsRoute(
   const limit = parseLimit(q.limit);
   const installationIds = grantedInstallationIds(session);
   const visible = (rows: RefusalRecord[]): RefusalRecord[] =>
-    rows.filter((r) => canAdminInstallation(session, r.installationId));
+    rows.filter((r) => canReadRepo(session, r.installationId, r.repoId));
 
   let page: Page<RefusalRecord>;
   let scope: CursorScope;
@@ -2481,8 +2610,9 @@ async function listRefusalsRoute(
     scope = { view: 'unclaimed:repo', installationIds, repoId };
     const opened = openCursor(q.cursor, scope, secret);
     if (!opened.ok) return problem(400, CURSOR_REFUSED);
+    const readable = readableAnywhere(session, repoId);
     page = await collectVisible(
-      (cursor) => listRefusalsByRepo(repoId, { limit, cursor }),
+      async (cursor) => (readable ? listRefusalsByRepo(repoId, { limit, cursor }) : { runs: [] }),
       visible,
       limit,
       opened.cursor,
@@ -2514,27 +2644,51 @@ async function listRefusalsRoute(
 // ---- authorization helpers -------------------------------------------------
 
 /**
- * Resolve `{repoId}` to a repo row the session may administer. The repo row lives under an
- * installation partition, so the caller must supply `?installation=` — we then check the
- * session's installation grant. This is the single choke point for repo authorization.
+ * Whether the session may read this repo under any installation. When not, a `?repo=` list answers
+ * one empty page without a query, the same as for a repo that does not exist.
+ */
+function readableAnywhere(session: SessionPayload, repoId: number): boolean {
+  return session.installations.some((i) => canReadRepo(session, i.installationId, repoId));
+}
+
+/** The repo as the console shows it, with whether THIS session may change its settings. */
+function repoViewFor(session: SessionPayload, repo: RepoRecord): RepoView {
+  return {
+    ...toRepoView(repo),
+    canConfigure: canAdminRepo(session, repo.installationId, repo.repoId),
+  };
+}
+
+/**
+ * Resolve `{repoId}` to a repo row the session may read or administer, whichever the route
+ * `need`s. The repo row lives under an installation partition, so the caller must supply
+ * `?installation=`. This is the single choke point for repo authorization, and it decides before
+ * any lookup: a repo the session may not read looks the same as one that does not exist.
  */
 async function authorizeRepo(
   session: SessionPayload,
   match: RouteMatch,
   q: Record<string, string | undefined>,
+  need: RepoAccess,
 ): Promise<{ record: RepoRecord } | { reply: Reply }> {
   const repoId = asPositiveInt(match.params.repoId);
   if (!repoId) return { reply: problem(400, 'repoId must be numeric') };
   const installationId = asPositiveInt(q.installation);
   if (!installationId) return { reply: problem(400, 'installation query param required') };
-  if (!canAdminInstallation(session, installationId)) return { reply: problem(403, 'forbidden') };
+  if (!canSeeInstallation(session, installationId)) return { reply: problem(403, 'forbidden') };
+  if (!canReadRepo(session, installationId, repoId)) {
+    return { reply: problem(404, 'repo not found') };
+  }
+  if (need === 'admin' && !canAdminRepo(session, installationId, repoId)) {
+    return { reply: problem(403, 'repository admin on GitHub is required') };
+  }
   const record = await getRepo(installationId, repoId);
   if (!record) return { reply: problem(404, 'repo not found') };
   return { record };
 }
 
 /**
- * Resolve a run row and check the session administers its installation.
+ * Resolve a run row and check the session may read its repo.
  *
  * Unlike `authorizeRepo` (which checks the grant BEFORE any lookup), the grant here is
  * only checkable after reading the row — so a denial answers **404, not 403**: a 403 on a
@@ -2561,7 +2715,7 @@ export function gateRunRecord(
   record: RunRecord | undefined,
 ): { record: RunRecord } | { reply: Reply } {
   if (!record) return { reply: problem(404, 'run not found') };
-  if (!canAdminInstallation(session, record.installationId)) {
+  if (!canReadRepo(session, record.installationId, record.repoId)) {
     return { reply: problem(404, 'run not found') };
   }
   return { record };

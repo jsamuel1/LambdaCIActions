@@ -86,7 +86,8 @@ export { DEFAULT_REPORTS_MODEL_ID } from './env-config.js';
  * a **narrow, mostly-read** posture:
  *   - DynamoDB: table-wide read; writes limited to `UpdateItem` (config patches, plus the
  *     ADR-037 installation index repair — both `SET`s of specific attributes on an existing
- *     row). No `PutItem`/`DeleteItem`, so it cannot forge run rows or delete history.
+ *     row — and the ADR-068 grant row of a person signing in). `PutItem`/`DeleteItem` only on
+ *     installation partitions, so it cannot delete run history.
  *   - SSM: reads ONLY its own OAuth client id/secret + session key, plus the plain-String
  *     runner-label allowlist the console reconciles against the catalog (ADR-051). Every other
  *     parameter is checked for presence via `DescribeParameters` (a metadata action that returns
@@ -155,6 +156,7 @@ export class MgmtStack extends Stack {
         PUBLIC_ORIGIN: props.publicOrigin ?? '',
         RUNNER_LABELS_PARAM: `${ssmPrefix}/config/runner-labels`,
         PLATFORM_ADMINS_PARAM: `${ssmPrefix}/config/platform-admins`,
+        CONSOLE_USERS_PARAM: `${ssmPrefix}/config/console-user-ids`,
         APPCFG_BROKER_NAME: props.appcfgBrokerName ?? '',
         FLAVORVAL_FUNCTION_NAME: props.flavorvalFunctionName ?? '',
         WEBHOOK_URL: props.webhookUrl ?? '',
@@ -169,10 +171,10 @@ export class MgmtStack extends Stack {
 
     // Reads across all entities (runs, installs, repos, workflow analyses).
     table.grantReadData(fn);
-    // Config writes ONLY: UpdateItem on the table. No Put/Delete here → cannot forge or destroy
-    // run history, only patch existing rows. The handler restricts what it patches: repo
-    // config (enabled/mode/defaultFlavor/flavorMap) and the ADR-037 installation GSI1 index
-    // repair (gsi1pk/gsi1sk on an installation the session is already authorized for).
+    // UpdateItem on the table. No Put/Delete here → cannot destroy run history. The handler restricts what it patches: repo
+    // config (enabled/mode/defaultFlavor/flavorMap), the ADR-037 installation GSI1 index
+    // repair (gsi1pk/gsi1sk on an installation the session is already authorized for), and the
+    // ADR-068 grant row (`GRANT#<userId>`), which `UpdateItem` creates at sign-in.
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'PatchRepoConfig',
@@ -208,7 +210,7 @@ export class MgmtStack extends Stack {
     // Its OWN secrets only (OAuth client creds + session signing key), plus the two
     // NON-secret config parameters the Settings screen reports as effective values.
     // `runner-labels` and `platform-admins` are String (not SecureString) by design: labels
-    // appear in every workflow file and the admin list is a set of GitHub logins — neither is
+    // appear in every workflow file and the admin list is a set of GitHub user ids — neither is
     // a secret, and showing the effective value is the point (spec 04 § Settings).
     //
     // `runner-labels` has a SECOND reader since ADR-051: the live control-plane reconciliation
@@ -225,6 +227,7 @@ export class MgmtStack extends Stack {
           paramArn(`${ssmPrefix}/mgmt/session-secret`),
           paramArn(`${ssmPrefix}/config/runner-labels`),
           paramArn(`${ssmPrefix}/config/platform-admins`),
+          paramArn(`${ssmPrefix}/config/console-user-ids`),
         ],
       }),
     );

@@ -423,17 +423,20 @@ const OAUTH_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 
 /**
  * Exchange an OAuth `code` for a **user** access token (spec 04 § Auth). The token is used
- * once — to identify the operator and enumerate the installations they may administer —
- * and is then discarded; it is never persisted or put in the session cookie (ADR-022).
+ * once — to identify the operator and read which repos they may use (ADR-068) — and is then
+ * discarded; it is never persisted or put in the session cookie (ADR-022).
  */
 export async function exchangeOauthCode(params: {
   clientId: string;
   clientSecret: string;
   code: string;
   redirectUri: string;
+  /** Abort the request — see `githubJson`. */
+  signal?: AbortSignal;
 }): Promise<string> {
   const res = await fetch(OAUTH_TOKEN_URL, {
     method: 'POST',
+    signal: params.signal,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -463,30 +466,80 @@ export async function exchangeOauthCode(params: {
 }
 
 /** The authenticated operator's GitHub login. */
-export async function getOauthUser(userToken: string): Promise<{ login: string; id: number }> {
+export async function getOauthUser(
+  userToken: string,
+  signal?: AbortSignal,
+): Promise<{ login: string; id: number }> {
   const { body } = await githubJson<{ login: string; id: number }>('/user', {
     token: userToken,
     tokenType: 'Bearer',
+    signal,
   });
   return { login: body.login, id: body.id };
+}
+
+/** An installation of this App that a user has some access to. */
+export interface UserInstallation {
+  installationId: number;
+  accountLogin: string;
+  accountId?: number;
+  accountType?: string;
+  suspended: boolean;
 }
 
 /**
  * Installations of THIS App that the user can see (`GET /user/installations`).
  *
- * Authorization for the whole management API derives from this list: GitHub only returns
- * installations on accounts/repos the user has access to, so we never have to interpret
- * org roles ourselves. Filtered to admin-capable accounts by GitHub's own semantics.
+ * GitHub lists an installation when the user has read, write or admin access to something in
+ * it. What they may do with each repo comes from {@link listUserInstallationRepos}.
  */
 export async function listUserInstallations(
   userToken: string,
-): Promise<{ installationId: number; accountLogin: string }[]> {
-  const { body } = await githubJson<{
-    installations?: { id: number; account?: { login?: string } }[];
-  }>('/user/installations?per_page=100', { token: userToken, tokenType: 'Bearer' });
-  return (body.installations ?? []).map((i) => ({
+  signal?: AbortSignal,
+): Promise<UserInstallation[]> {
+  interface Raw {
+    id: number;
+    account?: { login?: string; id?: number; type?: string };
+    suspended_at?: string | null;
+  }
+  const raw = await githubPaged<Raw>(
+    '/user/installations?per_page=100',
+    (body) => (body as { installations?: Raw[] }).installations ?? [],
+    { token: userToken, tokenType: 'Bearer', signal },
+    { maxPages: 10 },
+  );
+  return raw.map((i) => ({
     installationId: i.id,
     accountLogin: i.account?.login ?? '',
+    accountId: i.account?.id,
+    accountType: i.account?.type,
+    suspended: Boolean(i.suspended_at),
+  }));
+}
+
+/**
+ * The repos of one installation the user has access to, with GitHub's own answer on whether they
+ * may read and administer each. A missing or non-boolean permission counts as no.
+ */
+export async function listUserInstallationRepos(
+  userToken: string,
+  installationId: number,
+  signal?: AbortSignal,
+): Promise<{ repoId: number; read: boolean; admin: boolean }[]> {
+  interface Raw {
+    id: number;
+    permissions?: { pull?: unknown; admin?: unknown };
+  }
+  const raw = await githubPaged<Raw>(
+    `/user/installations/${installationId}/repositories?per_page=100`,
+    (body) => (body as { repositories?: Raw[] }).repositories ?? [],
+    { token: userToken, tokenType: 'Bearer', signal },
+    { maxPages: 50 },
+  );
+  return raw.map((r) => ({
+    repoId: r.id,
+    read: r.permissions?.pull === true,
+    admin: r.permissions?.admin === true,
   }));
 }
 
@@ -689,6 +742,8 @@ export async function redeliverAppHook(
 export interface WorkflowFileRef {
   path: string;
   sha: string;
+  /** File size in bytes, when GitHub lists it. */
+  size?: number;
 }
 
 /**
@@ -703,9 +758,9 @@ export async function listWorkflowFiles(params: {
   repo: string;
 }): Promise<WorkflowFileRef[]> {
   const token = await getInstallationToken(params.appId, params.pem, params.installationId);
-  let body: { type: string; path: string; sha: string; name: string }[];
+  let body: { type: string; path: string; sha: string; name: string; size?: number }[];
   try {
-    ({ body } = await githubJson<{ type: string; path: string; sha: string; name: string }[]>(
+    ({ body } = await githubJson<typeof body>(
       `/repos/${params.owner}/${params.repo}/contents/.github/workflows`,
       { token, tokenType: 'token' },
     ));
@@ -717,7 +772,7 @@ export async function listWorkflowFiles(params: {
   if (!Array.isArray(body)) return [];
   return body
     .filter((f) => f.type === 'file' && /\.ya?ml$/i.test(f.name))
-    .map((f) => ({ path: f.path, sha: f.sha }));
+    .map((f) => ({ path: f.path, sha: f.sha, ...(typeof f.size === 'number' ? { size: f.size } : {}) }));
 }
 
 /**
@@ -757,6 +812,45 @@ export async function getFileContent(params: {
 //   - reachable only from the dedicated rewrite λ (never the management API),
 //   - gated by a deployment flag AND a per-repo opt-in (ADR-031),
 //   - branch + PR only: no direct commit to the default branch, never a force-push.
+
+/**
+ * A repository's current name and default branch, looked up by its id, which stays the same when the
+ * repository is renamed. Throws a 404 {@link GithubApiError} when there is none.
+ */
+export async function getRepoById(params: {
+  appId: string;
+  pem: string;
+  installationId: number;
+  repoId: number;
+}): Promise<{ owner: string; repo: string; repoFullName: string; defaultBranch: string }> {
+  const token = await getInstallationToken(params.appId, params.pem, params.installationId);
+  const { body } = await githubJson<{ id?: number; full_name?: string; default_branch?: string }>(
+    `/repositories/${params.repoId}`,
+    { token, tokenType: 'token' },
+  );
+  const [owner, repo] = (body.full_name ?? '').split('/');
+  if (body.id !== params.repoId || !owner || !repo || !body.default_branch) {
+    throw new Error(`GitHub's answer for repository ${params.repoId} is incomplete`);
+  }
+  return { owner, repo, repoFullName: `${owner}/${repo}`, defaultBranch: body.default_branch };
+}
+
+/** The installation a repo belongs to now. Throws a 404 {@link GithubApiError} when there is none. */
+export async function getRepoInstallationId(params: {
+  appId: string;
+  pem: string;
+  owner: string;
+  repo: string;
+}): Promise<number> {
+  const { body } = await githubJson<{ id?: number }>(
+    `/repos/${params.owner}/${params.repo}/installation`,
+    { token: createAppJwt(params.appId, params.pem), tokenType: 'Bearer' },
+  );
+  if (typeof body.id !== 'number') {
+    throw new Error(`GitHub's answer for the installation of ${params.owner}/${params.repo} is incomplete`);
+  }
+  return body.id;
+}
 
 /** Repo metadata we need to branch from (`default_branch`). */
 export async function getRepoDefaultBranch(params: {
@@ -842,6 +936,41 @@ export async function getBranchSha(params: {
     if (err instanceof Error && err.message.includes('HTTP 404')) return undefined;
     throw err;
   }
+}
+
+/** GitHub lists at most this many files in one comparison. */
+const COMPARE_FILES_MAX = 300;
+
+/**
+ * What a commit changes relative to the point where it left `base` (what a PR would show).
+ * `complete` is false when GitHub may have cut the file list short.
+ */
+export async function compareToBase(params: {
+  appId: string;
+  pem: string;
+  installationId: number;
+  owner: string;
+  repo: string;
+  base: string;
+  headSha: string;
+}): Promise<{ mergeBaseSha: string; files: { path: string; status: string }[]; complete: boolean }> {
+  const token = await getInstallationToken(params.appId, params.pem, params.installationId);
+  const { body } = await githubJson<{
+    merge_base_commit?: { sha?: string };
+    files?: { filename: string; status: string }[];
+  }>(
+    `/repos/${params.owner}/${params.repo}/compare/${encodeRefPath(params.base)}...${params.headSha}`,
+    { token, tokenType: 'token' },
+  );
+  const mergeBaseSha = body.merge_base_commit?.sha;
+  if (!mergeBaseSha || !Array.isArray(body.files)) {
+    throw new Error('GitHub comparison has no merge base or file list');
+  }
+  return {
+    mergeBaseSha,
+    files: body.files.map((f) => ({ path: f.filename, status: f.status })),
+    complete: body.files.length < COMPARE_FILES_MAX,
+  };
 }
 
 /**

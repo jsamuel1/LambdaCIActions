@@ -2,7 +2,7 @@ import { listRepos } from '../shared/install-store.js';
 import { listRunsByRepo } from '../shared/run-store.js';
 import type { RunRecord } from '../shared/types.js';
 import type { RawCursor } from '../shared/cursor.js';
-import type { SessionPayload } from './session.js';
+import { canReadRepo, type SessionPayload } from './session.js';
 import type { ReportSpec } from './reports.js';
 
 /**
@@ -18,9 +18,11 @@ import type { ReportSpec } from './reports.js';
  * an aggregate it is a data-isolation bug waiting to happen: a single missed filter turns a
  * per-tenant total into a platform-wide one, and unlike a leaked row a leaked *number* looks
  * plausible. So reporting inverts the order — it resolves the operator's visible repos FIRST
- * (from the installation partition their session grants) and only queries GSI2 partitions
- * belonging to those repos. A run row from another tenant is never fetched, so there is no
- * filter left to forget.
+ * (the repos they may read on GitHub) and only queries GSI2 partitions belonging to those repos.
+ *
+ * One row check remains: GSI2 is keyed by repo id, and a repo keeps its id when it moves to
+ * another installation. Rows from an installation the session has no grant for are dropped
+ * before they are counted (ADR-068).
  *
  * Cost of that choice: reads scale with (visible repos × pages), and a wide window over many
  * repos hits a page budget. We report `complete: false` rather than silently truncating.
@@ -60,8 +62,8 @@ export interface FetchResult {
 }
 
 /**
- * Resolve the repos an operator may report on: every repo under every installation their
- * session grants. This — NOT any spec field — is the authorization boundary.
+ * Resolve the repos an operator may report on: every stored repo they may read on GitHub.
+ * This — NOT any spec field — is the authorization boundary.
  *
  * `spec.filters.repoIds` can only narrow it: the intersection is taken, so a spec naming a
  * foreign repo (whether typed by a user or hallucinated by the model) contributes nothing
@@ -74,7 +76,11 @@ export async function resolveVisibleRepos(
 ): Promise<{ repoId: number; repoFullName: string }[]> {
   const fetchRepos = deps.listRepos ?? listRepos;
   const perInstall = await Promise.all(
-    session.installations.map((i) => fetchRepos(i.installationId)),
+    session.installations.map(async (i) =>
+      (await fetchRepos(i.installationId)).filter((r) =>
+        canReadRepo(session, i.installationId, r.repoId),
+      ),
+    ),
   );
   let repos = perInstall.flat().map((r) => ({ repoId: r.repoId, repoFullName: r.repoFullName }));
   const requested = spec?.filters.repoIds;
@@ -132,6 +138,7 @@ export async function fetchReportRuns(
             continue;
           }
           if (t >= toMs) continue; // newer than the window (only possible with an explicit `to`)
+          if (!canReadRepo(session, r.installationId, r.repoId)) continue;
           runs.push(r);
         }
         if (runs.length >= MAX_TOTAL_ROWS) {

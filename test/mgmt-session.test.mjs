@@ -8,12 +8,15 @@ import {
   serializeCookie,
   signState,
   verifyState,
-  canAdminInstallation,
+  canSeeInstallation,
+  canUseConsole,
+  parseUserIds,
   SESSION_TTL_SECONDS,
 } from '../dist/src/mgmt/session.js';
 
 const SECRET = 'test-session-secret-abc123';
 const payload = {
+  userId: 42,
   login: 'octocat',
   installations: [
     { installationId: 111, accountLogin: 'acme' },
@@ -25,11 +28,11 @@ test('an empty-grant session round-trips and authorizes nothing', () => {
   // Minted by the OAuth callback when GitHub returns zero installations, so a first-run
   // operator can reach the Setup screen instead of looping on the login prompt. It must
   // stay a valid session that grants NO installation.
-  const token = encodeSession({ login: 'newbie', installations: [] }, SECRET);
+  const token = encodeSession({ userId: 7, login: 'newbie', installations: [] }, SECRET);
   const decoded = decodeSession(token, SECRET);
   assert.equal(decoded.login, 'newbie');
   assert.deepEqual(decoded.installations, []);
-  assert.equal(canAdminInstallation(decoded, 111), false);
+  assert.equal(canSeeInstallation(decoded, 111), false);
 });
 
 test('round-trips a session', () => {
@@ -76,14 +79,14 @@ test('session never carries a GitHub token (ADR-022)', () => {
   const token = encodeSession(payload, SECRET);
   const json = Buffer.from(token.split('.')[0], 'base64url').toString('utf8');
   const obj = JSON.parse(json);
-  assert.deepEqual(Object.keys(obj).sort(), ['exp', 'iat', 'installations', 'login']);
+  assert.deepEqual(Object.keys(obj).sort(), ['exp', 'iat', 'installations', 'login', 'userId']);
 });
 
 test('authorization is scoped to the session installations', () => {
   const s = decodeSession(encodeSession(payload, SECRET), SECRET);
-  assert.equal(canAdminInstallation(s, 111), true);
-  assert.equal(canAdminInstallation(s, 222), true);
-  assert.equal(canAdminInstallation(s, 333), false);
+  assert.equal(canSeeInstallation(s, 111), true);
+  assert.equal(canSeeInstallation(s, 222), true);
+  assert.equal(canSeeInstallation(s, 333), false);
 });
 
 test('OAuth state signing round-trips and rejects forgery', () => {
@@ -126,4 +129,21 @@ test('a malformed percent-escape does not throw', () => {
 
 test('well-formed escapes are still decoded', () => {
   assert.equal(parseCookies('a=b%20c').a, 'b c');
+});
+
+// --- Who may use the console ----------------------------------------------------
+test('only listed GitHub user ids may use the console, and an unset list lets nobody in', () => {
+  assert.equal(canUseConsole(42, parseUserIds('42')), true);
+  assert.equal(canUseConsole(42, parseUserIds(' 7 , 42 ')), true);
+  for (const raw of [undefined, '', ' , ', '7', '420', '4', '42x', '42,someone', '-42', '4.2e1', '042']) {
+    assert.equal(canUseConsole(42, parseUserIds(raw)), false, String(raw));
+  }
+});
+
+test('a session without a user id is refused', () => {
+  const { userId, ...old } = payload;
+  assert.equal(userId, 42);
+  for (const bad of [old, { ...old, userId: '42' }, { ...old, userId: 0 }, { ...old, userId: null }]) {
+    assert.equal(decodeSession(encodeSession(bad, SECRET), SECRET), undefined);
+  }
 });

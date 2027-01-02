@@ -21,8 +21,8 @@ export function Setup(): React.JSX.Element {
         {!installs.data.installations.length ? (
           <p className="muted">
             You have no LambdaCIActions App installations. Install the GitHub App on an org or
-            user account and grant it the repositories you want to run on CI, then reload this
-            page.
+            user account and grant it the repositories you want to run on CI, then sign out and
+            in again.
           </p>
         ) : (
           <table>

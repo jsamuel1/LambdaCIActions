@@ -78,15 +78,15 @@ export function Dashboard({
         </p>
       )}
       <p className="muted">
-        Counts are platform-wide; run lists and stuck runs are scoped to your installations.
+        Counts are platform-wide; run lists and stuck runs show the repos you can read.
       </p>
 
       {h.cost && (
         <div className="card">
           <h2>Cost estimate</h2>
           <p className="muted">
-            Estimated microVM spend over the {h.cost.jobs} most recent finished job(s) in your
-            installations that actually launched a VM — wall-clock minutes × flavor rate, so an
+            Estimated microVM spend over the {h.cost.jobs} most recent finished job(s) in the
+            repos you can read that actually launched a VM — wall-clock minutes × flavor rate, so an
             upper bound. Counted per JOB, not per workflow run: a matrix workflow contributes
             one row per variant. A sample, not a complete window, and not a billing report: use
             Cost Explorer for actuals.

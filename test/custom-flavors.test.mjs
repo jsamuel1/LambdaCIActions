@@ -67,7 +67,7 @@ import { analyzeCompat } from '../dist/src/ingest/compat.js';
 import { getMicroVMImageState } from '../dist/src/shared/microvm.js';
 
 /** A well-formed microVM image ARN, for probe tests. */
-const ARN = 'arn:aws:lambda:us-west-2:123456789012:microvm-image/operator-gpu';
+const ARN = 'arn:aws:lambda:us-west-2:123456789012:microvm-image/lca-42-operator-gpu';
 
 /** A registered-and-valid custom flavor, as the resolver would receive it. */
 function validCustom(over = {}) {
@@ -93,7 +93,7 @@ function record(over = {}) {
     memoryMb: 8192,
     capabilities: ['python'],
     description: 'operator image',
-    imageArn: 'arn:aws:lambda:us-west-2:1234567890:microvm-image/x',
+    imageArn: 'arn:aws:lambda:us-west-2:123456789012:microvm-image/lca-42-x',
     smokeRepoFullName: 'acme/ci',
     ...over,
   });
@@ -801,7 +801,7 @@ test('parseHookRequest serves a smoke ref and still rejects a malformed one', ()
 
 test('custom flavors appear in every state, carrying routability per row', () => {
   const views = buildFlavorViews({ base: true }, [
-    { ...toCatalogFlavor(record({ base: 'ok' })), imageArn: 'arn:x', state: 'valid' },
+    { ...toCatalogFlavor(record({ base: 'ok' })), imageArn: ARN, state: 'valid' },
     { ...toCatalogFlavor(record({ base: 'bad' })), imageArn: 'arn:y', state: 'invalid', reason: 'smoke run failed: …' },
     { ...toCatalogFlavor(record({ base: 'new' })), imageArn: 'arn:z', state: 'pending' },
   ]);
@@ -928,7 +928,7 @@ test('the flavor cap is orders of magnitude below a DynamoDB query page', () => 
   // could truncate the page, silently drop later `valid` flavors out of ingest's claim allowlist,
   // and let the registration cap itself be bypassed (it counts only the page it got back). Deriving
   // the worst case from the caps means adding a new unbounded field, or raising one, fails HERE.
-  const arnPrefix = 'arn:aws:lambda:us-west-2:123456789012:microvm-image/';
+  const arnPrefix = 'arn:aws:lambda:us-west-2:123456789012:microvm-image/lca-42-';
   const rec = buildFlavorRecord({
     installationId: 42,
     base: 'g'.repeat(MAX_CUSTOM_FLAVOR_BASE_LENGTH),
